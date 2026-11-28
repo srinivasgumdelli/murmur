@@ -2,6 +2,8 @@ package murmurconnect
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,13 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
-
-const watchToken = "wt-secret-token-value"
 
 type watchStub struct {
 	mu       sync.Mutex
@@ -23,12 +24,16 @@ type watchStub struct {
 	expired  bool
 	messages string // JSON for the "messages" field returned after the cursor
 	lastID   int
+	token    string        // expected X-Murmur-Key
+	hold     bool          // block non-seed polls until the client goes away
+	held     chan struct{} // receives once per held poll
+	release  chan struct{} // closed to free held polls
 }
 
 func (s *watchStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r.Header.Get("X-Murmur-Key") != watchToken || r.URL.Path != "/messages/poll" || r.URL.Query().Get("agent") != "me" {
+	if r.Header.Get("X-Murmur-Key") != s.token || r.URL.Path != "/messages/poll" || r.URL.Query().Get("agent") != "me" {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
@@ -43,7 +48,26 @@ func (s *watchStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"messages":[],"last_id":5}`)
 		return
 	}
+	if s.hold {
+		s.mu.Unlock()
+		s.held <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-s.release:
+		case <-time.After(30 * time.Second):
+		}
+		s.mu.Lock()
+	}
 	fmt.Fprintf(w, `{"messages":%s,"last_id":%d}`, s.messages, s.lastID)
+}
+
+func newToken(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return "wt-" + hex.EncodeToString(b)
 }
 
 func setupWatch(t *testing.T, stub *watchStub) (stateDir string, run func() (string, int)) {
@@ -53,11 +77,14 @@ func setupWatch(t *testing.T, stub *watchStub) (stateDir string, run func() (str
 			t.Skipf("requires %s", name)
 		}
 	}
+	if stub.token == "" {
+		stub.token = newToken(t)
+	}
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
 	stateDir = t.TempDir()
 	tok, _ := json.Marshal(map[string]string{
-		"token": watchToken, "agent": "me", "poll_url": srv.URL + "/messages/poll", "expires_at": "2099-01-01T00:00:00Z",
+		"token": stub.token, "agent": "me", "poll_url": srv.URL + "/messages/poll", "expires_at": "2099-01-01T00:00:00Z",
 	})
 	if err := os.WriteFile(filepath.Join(stateDir, "murmur-watch-token"), tok, 0600); err != nil {
 		t.Fatal(err)
@@ -162,42 +189,71 @@ func TestWatchTokenExpired(t *testing.T) {
 	}
 }
 
+// descendantArgs returns the command lines of root and every process below it.
+func descendantArgs(t *testing.T, root int) []string {
+	t.Helper()
+	out, err := exec.Command("ps", "-axww", "-o", "pid=,ppid=,args=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[int]string{}
+	children := map[int][]int{}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(f[0])
+		ppid, err2 := strconv.Atoi(f[1])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		args[pid] = strings.Join(f[2:], " ")
+		children[ppid] = append(children[ppid], pid)
+	}
+	var found []string
+	queue := []int{root}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		if a, ok := args[pid]; ok {
+			found = append(found, a)
+		}
+		queue = append(queue, children[pid]...)
+	}
+	return found
+}
+
 func TestWatchTokenNotInProcessArguments(t *testing.T) {
 	if _, err := exec.LookPath("ps"); err != nil {
 		t.Skip("requires ps")
 	}
-	stub := &watchStub{lastID: 6}
-	stub.messages = `[]`
+	stub := &watchStub{messages: `[]`, hold: true, held: make(chan struct{}, 100), release: make(chan struct{})}
 	state, _ := setupWatch(t, stub)
-	cmd := exec.Command("./murmur-watch.sh", state)
+	cmd := exec.Command(watchScript(), state)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		stub.mu.Lock()
-		n := len(stub.afters)
-		stub.mu.Unlock()
-		if n >= 2 { // seeded and long-polling
-			break
+	t.Cleanup(func() { close(stub.release); cmd.Process.Kill(); cmd.Wait() })
+	select {
+	case <-stub.held: // curl is now blocked inside a long poll
+	case <-time.After(10 * time.Second):
+		t.Fatal("watcher never reached a long poll")
+	}
+	sawCurl := false
+	for i := 0; i < 10; i++ {
+		for _, a := range descendantArgs(t, cmd.Process.Pid) {
+			if strings.Contains(a, "curl") {
+				sawCurl = true
+			}
+			if strings.Contains(a, stub.token) {
+				t.Fatalf("watch token appears in process arguments: %s", a)
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	for i := 0; i < 10; i++ {
-		out, err := exec.Command("ps", "-axww", "-o", "args").Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(out), watchToken) {
-			for _, l := range strings.Split(string(out), "\n") {
-				if strings.Contains(l, watchToken) {
-					t.Errorf("process args: %s", l)
-				}
-			}
-			t.FailNow()
-		}
-		time.Sleep(100 * time.Millisecond)
+	if !sawCurl {
+		t.Fatal("never observed the watcher's curl process, so the check proves nothing")
 	}
 }
 
@@ -213,4 +269,13 @@ func TestSkillHasNoPositionalParameters(t *testing.T) {
 			}
 		}
 	}
+}
+
+// watchScript is the script under test; WATCH_SCRIPT lets a reviewer point the
+// test at a modified copy.
+func watchScript() string {
+	if p := os.Getenv("WATCH_SCRIPT"); p != "" {
+		return p
+	}
+	return "./murmur-watch.sh"
 }
