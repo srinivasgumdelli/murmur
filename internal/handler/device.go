@@ -101,10 +101,13 @@ func normalizeUserCode(code string) (string, bool) {
 // as bidirectional overrides, that could disguise the text on the approval
 // page.
 func validDeviceDescription(description string) bool {
-	if description == "" || len(description) > maxMachineDescriptionLen {
-		return false
-	}
-	for _, c := range description {
+	return description != "" && len(description) <= maxMachineDescriptionLen && validDisplayText(description)
+}
+
+// validDisplayText refuses invalid UTF-8 and control and formatting
+// characters, which could disguise text an operator reads before approving.
+func validDisplayText(text string) bool {
+	for _, c := range text {
 		if c == unicode.ReplacementChar || unicode.IsControl(c) || unicode.Is(unicode.Cf, c) {
 			return false
 		}

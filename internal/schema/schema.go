@@ -160,6 +160,58 @@ CREATE TABLE IF NOT EXISTS watch_tokens (
     last_used_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_watch_tokens_agent ON watch_tokens (agent);
+-- Native MCP OAuth: Murmur is the authorization server for /mcp. Clients
+-- register dynamically, an operator approves each login on the consent
+-- page, and one grant binds a client to one agent. Codes and tokens are
+-- stored only as SHA-256 hashes.
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id     TEXT PRIMARY KEY,
+    client_name   TEXT NOT NULL,
+    redirect_uris TEXT[] NOT NULL,
+    -- The registered metadata, for display.
+    metadata      JSONB NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- 'dcr' for dynamic client registration.
+    source        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_grants (
+    id           BIGSERIAL PRIMARY KEY,
+    client_id    TEXT NOT NULL REFERENCES oauth_clients(client_id),
+    agent        TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_agent ON oauth_grants (agent);
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    token_hash TEXT PRIMARY KEY,
+    grant_id   BIGINT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
+    -- 'access' or 'refresh'.
+    kind       TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    -- Refresh tokens: set on rotation.
+    used_at    TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens (grant_id);
+-- A pending authorization request, carried through the consent page.
+CREATE TABLE IF NOT EXISTS oauth_requests (
+    request_id      TEXT PRIMARY KEY,
+    client_id       TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    redirect_uri    TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    code_challenge  TEXT NOT NULL,
+    resource        TEXT NOT NULL,
+    -- The remote address, shown on the consent page.
+    source          TEXT NOT NULL,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    decided_at      TIMESTAMPTZ,
+    -- Set on approval.
+    code_hash       TEXT UNIQUE,
+    code_expires_at TIMESTAMPTZ,
+    code_used_at    TIMESTAMPTZ,
+    grant_id        BIGINT REFERENCES oauth_grants(id) ON DELETE CASCADE
+);
 `
 
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {
