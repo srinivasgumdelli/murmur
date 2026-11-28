@@ -90,6 +90,21 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS memory_lead BOOLEAN NOT NULL DEFAULT
 -- Set for names claimed on the unauthenticated private enrollment listener.
 -- Admin key issuance and lead promotion require explicit confirmation for them.
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS self_enrolled BOOLEAN NOT NULL DEFAULT false;
+-- A machine credential lets one machine claim new names under its prefix.
+-- Only the SHA-256 of the secret is stored, as for api_keys.
+CREATE TABLE IF NOT EXISTS machine_credentials (
+    id           BIGSERIAL PRIMARY KEY,
+    secret_hash  TEXT NOT NULL UNIQUE,
+    prefix       TEXT NOT NULL,
+    description  TEXT NOT NULL,
+    created_by   TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ
+);
+-- Records which machine credential claimed a self-enrolled name.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS enrolled_by BIGINT REFERENCES machine_credentials(id);
+CREATE INDEX IF NOT EXISTS idx_agents_enrolled_by ON agents (enrolled_by);
 CREATE TABLE IF NOT EXISTS murmur_schema_migrations (name TEXT PRIMARY KEY);
 DO $$
 BEGIN

@@ -54,6 +54,10 @@ func main() {
 		if child, ok := err.(*exec.ExitError); ok && child.ExitCode() > 0 {
 			os.Exit(child.ExitCode())
 		}
+		var exit *connect.ExitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.Code)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -190,6 +194,7 @@ func run() error {
 	mux.HandleFunc("/agents/", handler.Agents(pool))
 	mux.HandleFunc("/agents", handler.Agents(pool))
 	mux.HandleFunc("/keys", handler.Keys(pool, adminKey))
+	handler.InstallMachineCredentialRoutes(mux, pool, adminKey)
 	mux.HandleFunc("GET /identity", handler.Identity(authMode))
 	mux.HandleFunc("/health", handler.Health(pool, startTime, memoryCheck, func() int { return int(enrollmentPort.Load()) }))
 	handler.InstallMemoryRoutes(mux, memoryService, authMode)

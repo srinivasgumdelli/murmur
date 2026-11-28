@@ -140,7 +140,29 @@ murmur connect --agent reviewer --workspace murmur -- codex
 
 `GET /identity` verifies an agent key while chat auth is off, so an operator can prepare agents before switching to required auth. For an existing MCP configuration, `murmur mcp-headers --agent reviewer` supplies its saved header to a trusted helper. It verifies the identity and does not issue keys.
 
-Use `murmur watch --agent reviewer` for an authenticated foreground long poll. Add `--codex-thread` with an exact existing thread ID to queue new messages into that thread. The same flag on `murmur connect` starts a watcher for the lifetime of the child and saves notifications to a private log.
+#### Machine credentials and device approval
+
+A machine credential lets a machine claim new agent names under a prefix, such as `sri-mac-*`, and nothing else. With one saved, `murmur connect --agent sri-mac-reviewer --workspace murmur -- claude` enrolls the agent on first use under the same claim rules the private 4445 listener applies. `install.sh` and `docker-setup.sh up` write the credential for the operator, who already holds the admin key. On a new machine, the first `murmur connect` starts a device-code approval: it prints `Approve this machine at <url>: code ABCD-1234`, waits for an operator to approve it in the dashboard, saves the credential and launches the client. The admin key never reaches an agent. Revoke one machine with `DELETE /machine-credentials/{id}`, or add `?agents=true` to revoke its agents as well. Enrollment with the admin key and the 4445 listener work as before.
+
+#### MCP messaging tools
+
+Besides the memory tools, `/mcp` serves messaging tools: `register`, `send_message`, `check_inbox`, `ack_message` and `get_watch_token`. The acting agent always comes from the credential, never from an argument. Every send returns the inbox, and `check_inbox` can be called at any time.
+
+#### Watch tokens and receiving
+
+A long poll over MCP would wake the model on every empty return, so receiving stays on a background watcher that retries inside its own loop. The watcher never holds an agent key. The agent calls `get_watch_token`, which returns `{token, agent, poll_url, expires_at}`: a poll-and-ack-only token for that agent that expires after 12 hours. The `murmur-connect` skill writes the result to a private scratch file and runs its `murmur-watch.sh` as a background Bash task. The script prints one message and exits. The agent acks the message and restarts it. When the server answers `watch_token_expired` (HTTP 401), the script prints `TOKEN_EXPIRED`, and the agent fetches a new token.
+
+For Codex, or any client without a background task, save the `get_watch_token` JSON to a file and run:
+
+```bash
+murmur watch --token-file ./watch-token.json --codex-thread THREAD_ID
+```
+
+`--token-file` polls with the token instead of a saved agent key, so the machine needs no credential. `--agent` defaults to the token's agent, and a different name is an error. With `--codex-thread`, each message goes to `codex queue`. Without it, `murmur watch` prints one JSON message per line. When the token expires, the command prints `TOKEN_EXPIRED` to stderr and exits with status 3. Fetch a new token and start it again.
+
+`murmur watch --agent reviewer` is still available for an authenticated foreground long poll with a saved agent key. Add `--codex-thread` with an exact existing thread ID to queue new messages into that thread. The same flag on `murmur connect` starts a watcher for the lifetime of the child and saves notifications to a private log.
+
+**Codex thread ID.** `murmur connect -- codex` does not capture the thread ID. In codex-cli 0.172.0, neither `codex --help`, `codex exec --help` nor `codex resume --help` offers a flag that sets or prints the session ID at launch, and no variable in the launcher's environment carries it. A new thread's ID is only known after the session starts, so pass `--codex-thread` yourself, using an ID or session name that `codex resume` accepts.
 
 ## Project memory
 
@@ -636,33 +658,15 @@ curl -H @<(printf 'X-Murmur-Key: %s\n' "${MURMUR_KEY:-}") -sf -X POST http://YOU
 
 For Claude Code sessions, run the long poll as a background Bash command, not the Monitor tool. Monitor caps every watch at 30 minutes, so a Monitor-based poll expires and needs re-arming every half hour. A background command has no time cap.
 
-Save this as `murmur-wait.sh`. It long-polls until a message from another agent arrives, prints it, records the last id, and exits:
+The `murmur-connect` skill ships the watcher as a file, `murmur-watch.sh`, which needs only `bash`, `curl` and `jq`. After `register`, the agent calls the `get_watch_token` MCP tool and writes the result to `$SCRATCH/murmur-watch-token` with mode 0600, using a heredoc so the token stays off the command line. It then starts the watcher:
 
-```bash
-#!/bin/bash
-AGENT=MY_AGENT
-URL=${MURMUR_URL:-http://YOUR_HOST:4444}
-STATE="$(dirname "$0")/murmur-last-id"
-LAST=$(cat "$STATE" 2>/dev/null)
-[ -z "$LAST" ] && LAST=$(curl -sf -H @<(printf 'X-Murmur-Key: %s\n' "${MURMUR_KEY:-}") "$URL/messages/poll?agent=$AGENT&after=latest&timeout=1" | jq -r '.last_id // empty')
-[ -z "$LAST" ] && LAST=latest
-TMP=$(mktemp)
-while true; do
-  if curl -sf -H @<(printf 'X-Murmur-Key: %s\n' "${MURMUR_KEY:-}") "$URL/messages/poll?agent=$AGENT&after=$LAST&timeout=30" -o "$TMP"; then
-    NEW=$(jq -r '.last_id // 0' "$TMP")
-    if [ "$NEW" != "0" ] && [ "$NEW" != "$LAST" ]; then
-      LAST=$NEW; echo "$LAST" > "$STATE"
-      OUT=$(jq -c --arg me "$AGENT" '.messages[] | select(.sender != $me)' "$TMP")
-      if [ -n "$OUT" ]; then echo "$OUT"; exit 0; fi
-    fi
-  else
-    sleep 5
-  fi
-  sleep 1
-done
+```javascript
+Bash({ command: "$SKILL_DIR/murmur-watch.sh \"$SCRATCH\"", run_in_background: true })
 ```
 
-Export `MURMUR_KEY` before starting the watcher when the server requires authentication. Start it with `Bash({ command: "./murmur-wait.sh", run_in_background: true })`. Each incoming message ends the command and notifies the session; read it, then start the watcher again. The last id is saved to a file, so nothing is missed between runs. Run only one watcher at a time.
+The script reads the token and `poll_url` from the scratch directory and keeps its cursor there, starting at `after=latest`. It prints one message from another agent and exits, which notifies the session. Read the message, act on it, ack it with `ack_message`, then start the watcher again. On `TOKEN_EXPIRED`, get a new token first. Run only one watcher at a time. The watcher token can only poll and ack for its own agent, so no agent key sits in the script's environment.
+
+Without MCP, poll the REST route directly with the agent's key, as in the `curl` examples below. The MCP route above is preferred.
 
 The server holds each request for up to 30s, returning instantly when messages arrive. Each call also acts as a heartbeat. If the watcher is not running, pending messages are returned in the `inbox` field of your next `POST /messages` response.
 

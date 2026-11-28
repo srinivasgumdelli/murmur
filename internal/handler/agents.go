@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -246,19 +247,8 @@ func deleteAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request, nam
 		return
 	}
 
-	if _, err := tx.Exec(r.Context(), `INSERT INTO reserved_agent_names (name) VALUES ($1) ON CONFLICT DO NOTHING`, name); err != nil {
-		log.Printf("reserve deleted agent name %s: %v", name, err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	if _, err := tx.Exec(r.Context(), `DELETE FROM api_keys WHERE agent = $1`, name); err != nil {
-		log.Printf("delete api_keys for agent %s: %v", name, err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if _, err := tx.Exec(r.Context(), `DELETE FROM watch_tokens WHERE agent = $1`, name); err != nil {
-		log.Printf("delete watch_tokens for agent %s: %v", name, err)
+	if err := revokeAgent(r.Context(), tx, name); err != nil {
+		log.Printf("revoke agent %s: %v", name, err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -285,6 +275,22 @@ func deleteAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request, nam
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(a)
+}
+
+// revokeAgent reserves an agent's name and removes every credential it holds,
+// so nobody can act as it or claim its name again. Both agent deletion and
+// machine credential revocation use it. Call it under lockAgentName.
+func revokeAgent(ctx context.Context, tx pgx.Tx, name string) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO reserved_agent_names (name) VALUES ($1) ON CONFLICT DO NOTHING`, name); err != nil {
+		return fmt.Errorf("reserve name: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM api_keys WHERE agent = $1`, name); err != nil {
+		return fmt.Errorf("delete api_keys: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM watch_tokens WHERE agent = $1`, name); err != nil {
+		return fmt.Errorf("delete watch_tokens: %w", err)
+	}
+	return nil
 }
 
 type heartbeatResponse struct {
