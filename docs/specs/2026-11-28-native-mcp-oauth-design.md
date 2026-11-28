@@ -23,7 +23,7 @@ Both clients already implement the MCP OAuth flow:
 
 - **Claude Code:** `/mcp` or `claude mcp login`. It uses dynamic client registration or a client ID metadata document. It sends credentials only to token endpoints served over HTTPS or on a loopback address (`localhost`, `127.0.0.1`, `::1`).
 - **Codex:** `codex mcp login`, with DCR or CIMD. A configured `bearer_token_env_var` is tried before a stored OAuth token.
-- **Moat:** it already proxies OAuth MCP servers. It reads the access token from the host's Claude Code credential store and refreshes it with the `refresh_token` grant. A Murmur entry that uses OAuth would therefore work in Moat sandboxes with no Moat change, replacing the `headersHelper` path from moat#5.
+- **Moat:** it already proxies OAuth MCP servers. It reads the access token from the host's Claude Code credential store and refreshes it with the `refresh_token` grant. Moat skipped that path for localhost servers, which it sends to the container unauthenticated, so a localhost Murmur entry that uses OAuth needs a small Moat change: proxy a localhost server when the host holds an OAuth token for it. With that, it replaces the `headersHelper` path from moat#5.
 
 The universal-connect spec deferred this path for three reasons: plain-HTTP non-loopback buses, the watcher's credential, and headless containers. This design keeps those cases on the existing path:
 
@@ -183,7 +183,7 @@ Expired requests, codes and tokens are deleted by the existing reaper.
 |---|---|---|
 | Claude Code (host) | `claude mcp add --transport http --scope user murmur http://localhost:4444/mcp`, then `/mcp` → Authenticate | Replaces the `headersHelper` entry. The skill's step 1 says this |
 | Codex (host) | `codex mcp add murmur --url http://localhost:4444/mcp`, then `codex mcp login murmur` | Remove `bearer_token_env_var` from the entry, or leave `MURMUR_KEY` unset; Codex tries the env var first |
-| Moat sandbox | Nothing: Moat proxies the host's OAuth token and refreshes it | The headersHelper path (moat#5) keeps working for key-based entries |
+| Moat sandbox | A Moat version that proxies localhost OAuth servers; Moat then proxies the host's OAuth token and refreshes it | The headersHelper path (moat#5) keeps working for key-based entries |
 | Compose container, remote plain-HTTP bus | Unchanged: 4445, machine credential or device approval | OAuth needs HTTPS or loopback |
 
 ## Compatibility
