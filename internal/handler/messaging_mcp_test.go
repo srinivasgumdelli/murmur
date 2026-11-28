@@ -250,7 +250,7 @@ func toolNames(t *testing.T, ctx context.Context, session *mcp.ClientSession) []
 	return names
 }
 
-var messagingToolNames = []string{"ack_message", "check_inbox", "list_agents", "register", "send_message"}
+var messagingToolNames = []string{"ack_message", "check_inbox", "get_watch_token", "list_agents", "register", "send_message"}
 
 func TestMessagingMCPWithoutMemory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

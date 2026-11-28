@@ -32,4 +32,8 @@ type Agent struct {
 	// SelfEnrolled is shown to admins: the name was claimed on the private
 	// enrollment listener and no admin has confirmed or reclaimed it.
 	SelfEnrolled *bool `json:"self_enrolled,omitempty"`
+	// WatcherLastSeen is shown to admins: when a watch token of the agent
+	// that has not expired was last used. Admins get null when there is none;
+	// other callers don't get the field.
+	WatcherLastSeen **time.Time `json:"watcher_last_seen,omitempty"`
 }

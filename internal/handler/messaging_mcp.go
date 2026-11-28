@@ -130,6 +130,17 @@ func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
 		return nil, listAgentsOutput{Agents: agents}, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
+		Name: "get_watch_token",
+		Description: "Return a token for a background watcher, with your agent name and the poll URL. " +
+			"The token only long-polls and acks your own messages, and expires after 12 hours.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		if _, err := messagingAgent(ctx); err != nil {
+			return nil, nil, err
+		}
+		out, err := issueWatchToken(ctx, pool, principalFromContext(ctx))
+		return messagingResult(out, err)
+	})
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "register",
 		Description: "Set your own role, description, capabilities and groups, and announce that you joined.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input registerInput) (*mcp.CallToolResult, any, error) {

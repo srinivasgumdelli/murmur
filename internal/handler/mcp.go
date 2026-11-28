@@ -33,7 +33,7 @@ func MCP(pool *pgxpool.Pool, svc *memory.Service, authMode string) http.Handler 
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		transport.ServeHTTP(w, r)
+		transport.ServeHTTP(w, withBaseURL(r))
 	})
 }
 

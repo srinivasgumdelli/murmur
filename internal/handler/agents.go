@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -165,7 +166,9 @@ func agentRoster(ctx context.Context, pool *pgxpool.Pool, admin bool, group stri
 	rows, err := pool.Query(ctx,
 		`SELECT name, session_id, role, description, capabilities, groups, status, last_seen, memory_lead,
 		    CASE WHEN $1 THEN EXISTS (SELECT 1 FROM api_keys WHERE agent = agents.name) END,
-		    CASE WHEN $1 THEN self_enrolled END
+		    CASE WHEN $1 THEN self_enrolled END,
+		    CASE WHEN $1 THEN (SELECT max(last_used_at) FROM watch_tokens
+		        WHERE agent = agents.name AND expires_at > now()) END
 		 FROM agents WHERE $2 = '' OR $2 = ANY(groups) ORDER BY last_seen DESC`, admin, group)
 	if err != nil {
 		log.Printf("query agents: %v", err)
@@ -176,9 +179,13 @@ func agentRoster(ctx context.Context, pool *pgxpool.Pool, admin bool, group stri
 	var agents []model.Agent
 	for rows.Next() {
 		var a model.Agent
-		if err := rows.Scan(&a.Name, &a.SessionID, &a.Role, &a.Description, &a.Capabilities, &a.Groups, &a.Status, &a.LastSeen, &a.MemoryLead, &a.KeyEnrolled, &a.SelfEnrolled); err != nil {
+		var watcherLastSeen *time.Time
+		if err := rows.Scan(&a.Name, &a.SessionID, &a.Role, &a.Description, &a.Capabilities, &a.Groups, &a.Status, &a.LastSeen, &a.MemoryLead, &a.KeyEnrolled, &a.SelfEnrolled, &watcherLastSeen); err != nil {
 			log.Printf("scan agent: %v", err)
 			return nil, errInternal
+		}
+		if admin {
+			a.WatcherLastSeen = &watcherLastSeen
 		}
 		agents = append(agents, a)
 	}
@@ -247,6 +254,11 @@ func deleteAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request, nam
 
 	if _, err := tx.Exec(r.Context(), `DELETE FROM api_keys WHERE agent = $1`, name); err != nil {
 		log.Printf("delete api_keys for agent %s: %v", name, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if _, err := tx.Exec(r.Context(), `DELETE FROM watch_tokens WHERE agent = $1`, name); err != nil {
+		log.Printf("delete watch_tokens for agent %s: %v", name, err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
