@@ -31,6 +31,7 @@ func startWatchBus(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *messa
 	mux.HandleFunc("GET /identity", Identity("required"))
 	mux.HandleFunc("/memories", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.Handle("/mcp", MCP(pool, nil, "required"))
+	installMachineCredentialRoutes(mux, pool, messagingTestAdmin, &claimLimiter{limit: 1000, window: time.Minute, now: time.Now})
 	server := httptest.NewServer(AuthMiddleware(pool, "required", messagingTestAdmin, mux))
 	t.Cleanup(server.Close)
 	return &messagingBus{t: t, ctx: ctx, pool: pool, server: server}
@@ -318,6 +319,59 @@ func TestWatchTokens(t *testing.T) {
 			t.Fatalf("poll after delete: %d %s", status, body)
 		}
 	})
+}
+
+func TestMachineRevocationDeletesWatchTokens(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := messagingTestPool(t, ctx)
+	bus := startWatchBus(t, ctx, pool)
+	postJSON := func(path, key, body string) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, bus.server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out
+	}
+	status, body := postJSON("/machine-credentials", messagingTestAdmin, `{"prefix":"wt-","description":"watch test"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create machine credential: %d %s", status, body)
+	}
+	cred := decodeJSON[struct {
+		ID     int64  `json:"id"`
+		Secret string `json:"secret"`
+	}](t, string(body))
+	const agentKey = "wt-machine-agent-key"
+	if status, body := postJSON("/enroll", cred.Secret, `{"agent":"wt-one","key_hash":"`+hashKey(agentKey)+`"}`); status != http.StatusOK {
+		t.Fatalf("claim wt-one: %d %s", status, body)
+	}
+	tok := bus.watchToken(agentKey)
+	other := bus.watchToken(bus.enroll("bystander"))
+
+	if status, body := bus.rest(http.MethodDelete, "/machine-credentials/"+strconv.FormatInt(cred.ID, 10)+"?agents=true", messagingTestAdmin, ""); status != http.StatusOK {
+		t.Fatalf("revoke machine credential: %d %s", status, body)
+	}
+	if n := bus.watchTokenCount("wt-one"); n != 0 {
+		t.Fatalf("wt-one has %d watch tokens after machine revocation", n)
+	}
+	if status, body := bus.watchRequest(http.MethodGet, "/messages/poll?agent=wt-one&after=latest&timeout=1", tok.Token, ""); status != http.StatusUnauthorized {
+		t.Fatalf("poll after machine revocation: %d %s", status, body)
+	}
+	if status, body := bus.watchRequest(http.MethodGet, "/messages/poll?agent=bystander&after=latest&timeout=1", other.Token, ""); status != http.StatusOK {
+		t.Fatalf("unrelated watch token after machine revocation: %d %s", status, body)
+	}
 }
 
 func TestWatchTokenCascadesWithAgentRow(t *testing.T) {
