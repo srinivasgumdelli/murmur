@@ -41,6 +41,12 @@ func saveMachine(path string, m machineCredential) error {
 	return saveKey(path, m.secret+" "+m.prefix)
 }
 
+// nameUnderPrefix matches the bus's rule: name starts with prefix, ignoring
+// letter case, and has at least one character after it.
+func nameUnderPrefix(name, prefix string) bool {
+	return len(name) > len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
 func validPrefix(prefix string) bool {
 	for _, r := range prefix {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
@@ -228,6 +234,11 @@ func claimWithMachine(ctx context.Context, c *client, o options, path string) (s
 		}
 		defer unlock()
 		if machine, err = readMachine(credPath); errors.Is(err, os.ErrNotExist) {
+			// Refuse before asking the operator, since an approval for this
+			// prefix could never claim the name.
+			if !nameUnderPrefix(o.agent, o.prefix) {
+				return "", fmt.Errorf("agent name %q does not start with %q, the prefix this machine asks the operator to approve; choose a name starting with %s, or pass --prefix", o.agent, o.prefix, o.prefix)
+			}
 			if machine, err = deviceFlow(ctx, c, o); err != nil {
 				return "", err
 			}
@@ -237,7 +248,7 @@ func claimWithMachine(ctx context.Context, c *client, o options, path string) (s
 	if err != nil {
 		return "", err
 	}
-	if !strings.HasPrefix(o.agent, machine.prefix) {
+	if !nameUnderPrefix(o.agent, machine.prefix) {
 		return "", fmt.Errorf("agent name %q is outside this machine's prefix %q; choose a name starting with %s", o.agent, machine.prefix, machine.prefix)
 	}
 

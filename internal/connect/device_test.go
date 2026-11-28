@@ -325,6 +325,42 @@ func TestConnectRunsDeviceFlowThenClaims(t *testing.T) {
 	}
 }
 
+func TestDeviceFlowRefusesNameOutsideRequestedPrefix(t *testing.T) {
+	isolate(t)
+	fastDevice(t)
+	bus := newMachineBus(t, "me-box-")
+	var requests atomic.Int32
+	inner := bus.server.Config.Handler
+	bus.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/device/") {
+			requests.Add(1)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	c, _ := newClient(bus.server.URL)
+	dir := filepath.Join(t.TempDir(), "profiles")
+	// The bare prefix is not a name under it either.
+	for _, agent := range []string{"reviewer", "me-box-"} {
+		_, err := loadCredential(t.Context(), c, options{agent: agent, dir: dir, description: "me@box", prefix: "me-box-"}, true)
+		if err == nil || !strings.Contains(err.Error(), `"me-box-"`) || !strings.Contains(err.Error(), "--prefix") {
+			t.Fatalf("agent %q: expected a prefix error, got %v", agent, err)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatal("the client asked for device approval for a name outside its prefix")
+	}
+}
+
+func TestNameUnderPrefixIgnoresCase(t *testing.T) {
+	for name, want := range map[string]bool{"me-box-a": true, "ME-Box-a": true, "me-box-": false, "me-bo": false, "other": false} {
+		if got := nameUnderPrefix(name, "me-box-"); got != want {
+			t.Errorf("nameUnderPrefix(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestMachineCredentialFileMustBePrivate(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX modes")
