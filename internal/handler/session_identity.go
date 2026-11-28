@@ -51,13 +51,22 @@ type sessionIdentities struct {
 	agents map[string]string
 	// holders maps a lowercased agent name to the session holding it,
 	// including a session whose claim is still in flight.
-	holders map[string]string
+	holders map[string]nameHolder
 	// watched records sessions with a goroutine waiting to release them.
 	watched map[string]bool
 }
 
+// nameHolder is the session holding a name, and its grant. Only sessions of
+// one grant compete for a name in memory: the database already refuses a
+// name to every other grant, so a session lingering after its grant was
+// revoked never blocks anyone.
+type nameHolder struct {
+	session string
+	grant   int64
+}
+
 func newSessionIdentities(pool *pgxpool.Pool) *sessionIdentities {
-	return &sessionIdentities{pool: pool, agents: map[string]string{}, holders: map[string]string{}, watched: map[string]bool{}}
+	return &sessionIdentities{pool: pool, agents: map[string]string{}, holders: map[string]nameHolder{}, watched: map[string]bool{}}
 }
 
 // sanitizeSessionName lowercases name, turns characters outside
@@ -208,7 +217,7 @@ func (s *sessionIdentities) unbind(id, name string) {
 	if s.agents[id] == name {
 		delete(s.agents, id)
 	}
-	if key := strings.ToLower(name); s.holders[key] == id {
+	if key := strings.ToLower(name); s.holders[key].session == id {
 		delete(s.holders, key)
 	}
 }
@@ -220,7 +229,7 @@ func (s *sessionIdentities) release(id string) {
 	delete(s.agents, id)
 	delete(s.watched, id)
 	for name, holder := range s.holders {
-		if holder == id {
+		if holder.session == id {
 			delete(s.holders, name)
 		}
 	}
@@ -232,27 +241,30 @@ func (s *sessionIdentities) bind(ctx context.Context, p principal, ss *mcp.Serve
 	id, key := ss.ID(), strings.ToLower(name)
 	s.mu.Lock()
 	previous := s.agents[id]
-	if holder := s.holders[key]; holder != "" && holder != id {
+	held, taken := s.holders[key]
+	if taken && held.session != id && held.grant == p.oauthGrant {
 		s.mu.Unlock()
 		return principal{}, errSessionNameInUse
 	}
-	s.holders[key] = id
+	if !taken || held.grant == p.oauthGrant {
+		s.holders[key] = nameHolder{id, p.oauthGrant}
+	}
 	s.mu.Unlock()
 
 	lead, err := claimSessionAgent(ctx, s.pool, p, name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		if s.holders[key] == id && !strings.EqualFold(previous, name) {
+		if s.holders[key].session == id && !strings.EqualFold(previous, name) {
 			delete(s.holders, key)
 		}
 		return principal{}, err
 	}
-	if previous != "" && !strings.EqualFold(previous, name) && s.holders[strings.ToLower(previous)] == id {
+	if previous != "" && !strings.EqualFold(previous, name) && s.holders[strings.ToLower(previous)].session == id {
 		delete(s.holders, strings.ToLower(previous))
 	}
 	s.agents[id] = name
-	s.holders[key] = id
+	s.holders[key] = nameHolder{id, p.oauthGrant}
 	// A session that closed while this claim ran gets a watcher whose Wait
 	// returns at once, so its entries never outlive it.
 	if !s.watched[id] {

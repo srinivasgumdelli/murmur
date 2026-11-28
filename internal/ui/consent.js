@@ -42,11 +42,7 @@ if (request) {
     const body = { request: request.dataset.request };
     const adminKey = document.getElementById("approve-key");
     if (action === "approve") {
-      body.agent = document.getElementById("agent-name").value.trim();
-      // Binding to an existing agent needs the second confirmation, and only
-      // for the name the page checked.
-      const bind = document.getElementById("bind-existing");
-      body.bind_existing = Boolean(bind?.checked) && body.agent === request.dataset.checkedName;
+      body.prefix = document.getElementById("agent-prefix").value.trim();
       // The key goes only into this request and is cleared from the field.
       body.admin_key = adminKey.value;
     }
@@ -55,7 +51,7 @@ if (request) {
       const out = await send("POST", `/oauth/consent/${action}`, body);
       form.hidden = true;
       result.textContent = action === "approve"
-        ? `Approved. The client now acts as ${out.agent}. Returning to the client.`
+        ? `Approved. Each session of the client now acts as an agent named ${out.prefix}…. Returning to the client.`
         : "Denied. Returning to the client.";
       result.hidden = false;
       window.location.assign(out.redirect_to);

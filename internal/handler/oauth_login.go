@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"mime"
@@ -288,66 +287,23 @@ func suggestedAgentBase(clientName string) string {
 	return name
 }
 
-type oauthNameStatus struct {
-	// status is "new", "existing" or "refused".
-	status string
-	notice string
-}
-
-// checkOAuthAgentName says whether a consent may create name ("new"), bind
-// to it after a second confirmation ("existing"), or must refuse it.
-// Binding is allowed only for an operator-made agent: never a self-enrolled
-// name, a reserved name without an agent, or a letter-case look-alike.
-func checkOAuthAgentName(ctx context.Context, db keyLookup, name string) (oauthNameStatus, error) {
-	if !model.ValidAgentName(name) || strings.EqualFold(name, "system") {
-		return oauthNameStatus{"refused", "That is not a valid agent name. Use letters, digits, '.', '_' and '-', starting with a letter or digit."}, nil
-	}
-	var exists, selfEnrolled, variant, selfEnrolledVariant, reserved bool
-	err := db.QueryRow(ctx, `SELECT
-		EXISTS (SELECT 1 FROM agents WHERE name = $1),
-		COALESCE((SELECT self_enrolled FROM agents WHERE name = $1), false),
-		EXISTS (SELECT 1 FROM agents WHERE lower(name) = lower($1) AND name <> $1),
-		EXISTS (SELECT 1 FROM agents WHERE lower(name) = lower($1) AND name <> $1 AND self_enrolled),
-		EXISTS (SELECT 1 FROM reserved_agent_names WHERE lower(name) = lower($1))
-			OR EXISTS (SELECT 1 FROM api_keys WHERE lower(agent) = lower($1))`, name).
-		Scan(&exists, &selfEnrolled, &variant, &selfEnrolledVariant, &reserved)
-	if err != nil {
-		return oauthNameStatus{}, err
-	}
-	switch {
-	case exists && selfEnrolled:
-		return oauthNameStatus{"refused", name + " claimed its name through self-enrollment, so a login cannot bind to it. Choose another name."}, nil
-	case exists && selfEnrolledVariant:
-		return oauthNameStatus{"refused", "A self-enrolled agent uses " + name + " in another letter case. Choose another name."}, nil
-	case exists:
-		return oauthNameStatus{status: "existing"}, nil
-	case variant:
-		return oauthNameStatus{"refused", "Another agent uses " + name + " in another letter case. Choose another name."}, nil
-	case reserved:
-		return oauthNameStatus{"refused", name + " is reserved by earlier messages or keys and has no agent. Choose another name."}, nil
-	}
-	return oauthNameStatus{status: "new"}, nil
-}
-
-// suggestOAuthAgentName returns the first new name among base, base-2,
-// base-3 and so on.
-func suggestOAuthAgentName(ctx context.Context, db keyLookup, clientName string) (string, error) {
+// suggestOAuthPrefix derives a name prefix from a client name, such as
+// "claude-code-" for Claude Code. The operator edits it on the consent page.
+func suggestOAuthPrefix(clientName string) string {
 	base := suggestedAgentBase(clientName)
-	for i := 1; i <= 100; i++ {
-		name := base
-		if i > 1 {
-			name = fmt.Sprintf("%s-%d", base, i)
-		}
-		status, err := checkOAuthAgentName(ctx, db, name)
-		if err != nil {
-			return "", err
-		}
-		if status.status == "new" {
-			return name, nil
-		}
+	if len(base) >= maxMachinePrefixLen {
+		base = strings.TrimRight(base[:maxMachinePrefixLen-1], "-")
 	}
-	// The operator edits it; approval checks it again.
-	return base, nil
+	return base + "-"
+}
+
+// oauthPrefixNotice explains why a prefix cannot be approved, or returns ""
+// for a valid one. Prefixes follow the machine-credential rules.
+func oauthPrefixNotice(prefix string) string {
+	if validMachinePrefix(prefix) {
+		return ""
+	}
+	return "A prefix must be a valid agent name of at most 64 characters that ends in '-', such as sri-claude-, and cannot stand for system."
 }
 
 // oauthConsentPage shows a sign-in form, or a pending login for the
@@ -397,20 +353,12 @@ func oauthConsentPage(pool *pgxpool.Pool, authMode, adminKey string) http.Handle
 		req.StartedAt = expiresAt.Add(-oauthRequestTTL).UTC().Format("2006-01-02 15:04:05 UTC")
 		req.ExpiresAt, req.ExpiresIn = ui.FormatExpiry(expiresAt, now)
 
-		if name := strings.TrimSpace(r.URL.Query().Get("name")); name != "" && len(name) <= 128 {
-			req.AgentName = name
-		} else if req.AgentName, err = suggestOAuthAgentName(r.Context(), pool, req.ClientName); err != nil {
-			log.Printf("oauth consent: suggest name: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
+		if prefix := strings.TrimSpace(r.URL.Query().Get("prefix")); prefix != "" && len(prefix) <= 128 {
+			req.Prefix = prefix
+		} else {
+			req.Prefix = suggestOAuthPrefix(req.ClientName)
 		}
-		status, err := checkOAuthAgentName(r.Context(), pool, req.AgentName)
-		if err != nil {
-			log.Printf("oauth consent: check name: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		req.NameStatus, req.NameNotice = status.status, status.notice
+		req.PrefixNotice = oauthPrefixNotice(req.Prefix)
 		page.Request = &req
 		ui.RenderConsent(w, http.StatusOK, page)
 	}
@@ -419,12 +367,7 @@ func oauthConsentPage(pool *pgxpool.Pool, authMode, adminKey string) http.Handle
 var (
 	errOAuthRequestNotFound   = errors.New("no login request has this ID")
 	errOAuthRequestNotPending = errors.New("this login request was already approved or denied, or has expired")
-	errOAuthBindUnconfirmed   = errors.New("confirm binding")
 )
-
-type oauthNameRefused struct{ notice string }
-
-func (e *oauthNameRefused) Error() string { return e.notice }
 
 // decideOAuthConsent approves or denies a pending login, once. Like
 // decideDevice, it takes the admin key in a key header, or an operator
@@ -448,10 +391,9 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 			return
 		}
 		var req struct {
-			Request      string `json:"request"`
-			Agent        string `json:"agent"`
-			BindExisting bool   `json:"bind_existing"`
-			AdminKey     string `json:"admin_key"`
+			Request  string `json:"request"`
+			Prefix   string `json:"prefix"`
+			AdminKey string `json:"admin_key"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		dec.DisallowUnknownFields()
@@ -467,7 +409,13 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 			http.Error(w, "invalid request ID", http.StatusBadRequest)
 			return
 		}
-		req.Agent = strings.TrimSpace(req.Agent)
+		req.Prefix = strings.TrimSpace(req.Prefix)
+		if approve {
+			if notice := oauthPrefixNotice(req.Prefix); notice != "" {
+				http.Error(w, notice, http.StatusBadRequest)
+				return
+			}
+		}
 
 		var redirectTo string
 		err := pgx.BeginFunc(r.Context(), pool, func(tx pgx.Tx) error {
@@ -492,12 +440,11 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 				return nil
 			}
 
-			if err := bindOAuthAgent(r.Context(), tx, req.Agent, req.BindExisting); err != nil {
-				return err
-			}
+			// The grant authorizes the prefix. Each MCP session claims its
+			// own agent under it on first use.
 			var grantID int64
-			if err := tx.QueryRow(r.Context(), `INSERT INTO oauth_grants (client_id, agent) VALUES ($1, $2) RETURNING id`,
-				clientID, req.Agent).Scan(&grantID); err != nil {
+			if err := tx.QueryRow(r.Context(), `INSERT INTO oauth_grants (client_id, prefix) VALUES ($1, $2) RETURNING id`,
+				clientID, req.Prefix).Scan(&grantID); err != nil {
 				return err
 			}
 			code, err := randomToken()
@@ -512,19 +459,12 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 			redirectTo = redirectWithParams(redirectURI, url.Values{"code": {code}, "state": {state}})
 			return nil
 		})
-		var refused *oauthNameRefused
 		switch {
 		case errors.Is(err, errOAuthRequestNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		case errors.Is(err, errOAuthRequestNotPending):
 			http.Error(w, err.Error(), http.StatusConflict)
-			return
-		case errors.Is(err, errOAuthBindUnconfirmed):
-			http.Error(w, "agent "+req.Agent+" already exists; check the name on the consent page and confirm that this login will act as it", http.StatusConflict)
-			return
-		case errors.As(err, &refused):
-			http.Error(w, refused.notice, http.StatusConflict)
 			return
 		case err != nil:
 			log.Printf("oauth consent decision: %v", err)
@@ -535,48 +475,14 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 		w.Header().Set("Content-Type", "application/json")
 		out := struct {
 			RedirectTo string `json:"redirect_to"`
-			Agent      string `json:"agent,omitempty"`
+			Prefix     string `json:"prefix,omitempty"`
 			Denied     bool   `json:"denied,omitempty"`
 		}{RedirectTo: redirectTo, Denied: !approve}
 		if approve {
-			out.Agent = req.Agent
+			out.Prefix = req.Prefix
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
-}
-
-// bindOAuthAgent makes agent the identity of a new grant. A new name is
-// created through the claim path, as an operator-made agent. An existing
-// name needs bindExisting, the consent page's second confirmation, and is
-// allowed only where checkOAuthAgentName allows it.
-func bindOAuthAgent(ctx context.Context, tx pgx.Tx, agent string, bindExisting bool) error {
-	if err := lockAgentName(ctx, tx, agent); err != nil {
-		return err
-	}
-	status, err := checkOAuthAgentName(ctx, tx, agent)
-	if err != nil {
-		return err
-	}
-	switch status.status {
-	case "refused":
-		return &oauthNameRefused{status.notice}
-	case "existing":
-		if !bindExisting {
-			return errOAuthBindUnconfirmed
-		}
-		// Hold the row so a concurrent reclaim or delete orders with this.
-		var selfEnrolled bool
-		err := tx.QueryRow(ctx, `SELECT self_enrolled FROM agents WHERE name = $1 FOR UPDATE`, agent).Scan(&selfEnrolled)
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && selfEnrolled) {
-			return &oauthNameRefused{"agent " + agent + " changed while approving; reload the page"}
-		}
-		return err
-	}
-	inserted, err := insertClaimedAgent(ctx, tx, agent, false, nil)
-	if errors.Is(err, errEnrollmentConflict) || (err == nil && !inserted) {
-		return &oauthNameRefused{"agent name " + agent + " was taken while approving; reload the page"}
-	}
-	return err
 }
 
 // oauthTokenResponse is the RFC 6749 section 5.1 response.

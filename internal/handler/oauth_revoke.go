@@ -23,20 +23,34 @@ const (
 	oauthGrantsPathByID = "/oauth/grants/{id}"
 )
 
-// revokeOAuthGrantsForAgent revokes every grant an agent holds and deletes
-// their tokens. Call it under lockAgentName, with the agent's other
-// credentials.
+// revokeOAuthGrantsForAgent revokes every grant whose legacy agent is agent,
+// as revokeOAuthGrant does. Call it under lockAgentName, with the agent's
+// other credentials.
 func revokeOAuthGrantsForAgent(ctx context.Context, tx pgx.Tx, agent string) error {
-	if _, err := tx.Exec(ctx, `UPDATE oauth_grants SET revoked_at = COALESCE(revoked_at, now()) WHERE agent = $1`, agent); err != nil {
+	rows, err := tx.Query(ctx, `SELECT id FROM oauth_grants WHERE agent = $1 ORDER BY id`, agent)
+	if err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM oauth_tokens WHERE grant_id IN (SELECT id FROM oauth_grants WHERE agent = $1)`, agent)
-	return err
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := revokeOAuthGrant(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// revokeOAuthGrant revokes one grant and deletes its tokens. It reports
-// whether the grant exists. Revoking twice keeps the first revoked_at.
+// revokeOAuthGrant revokes one grant, deletes its tokens, and revokes the
+// agents its sessions created, with their watch tokens, through
+// revokeAgent. A legacy agent the grant was bound to keeps its other
+// credentials. It reports whether the grant exists. Revoking twice keeps
+// the first revoked_at.
 func revokeOAuthGrant(ctx context.Context, tx pgx.Tx, id int64) (bool, error) {
+	// Update the grant before reading its agents. In-flight claims hold it
+	// shared, so this waits for them and then sees their agents.
 	var found int64
 	err := tx.QueryRow(ctx, `UPDATE oauth_grants SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 RETURNING id`, id).Scan(&found)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -45,8 +59,26 @@ func revokeOAuthGrant(ctx context.Context, tx pgx.Tx, id int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `DELETE FROM oauth_tokens WHERE grant_id = $1`, id)
-	return err == nil, err
+	if _, err := tx.Exec(ctx, `DELETE FROM oauth_tokens WHERE grant_id = $1`, id); err != nil {
+		return false, err
+	}
+	rows, err := tx.Query(ctx, `SELECT name FROM agents WHERE oauth_grant = $1 ORDER BY name`, id)
+	if err != nil {
+		return false, err
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		if err := lockAgentName(ctx, tx, name); err != nil {
+			return false, err
+		}
+		if err := revokeAgent(ctx, tx, name); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // InstallOAuthRevocationRoutes adds RFC 7009 revocation for clients and the
@@ -135,18 +167,23 @@ func revokeOAuthToken(pool *pgxpool.Pool, authMode, adminKey string, limiter *cl
 }
 
 type oauthGrantView struct {
-	ID           int64      `json:"id"`
-	ClientID     string     `json:"client_id"`
-	ClientName   string     `json:"client_name"`
-	RedirectURIs []string   `json:"redirect_uris"`
-	Agent        string     `json:"agent"`
-	CreatedAt    time.Time  `json:"created_at"`
-	LastUsedAt   *time.Time `json:"last_used_at"`
-	RevokedAt    *time.Time `json:"revoked_at"`
+	ID           int64    `json:"id"`
+	ClientID     string   `json:"client_id"`
+	ClientName   string   `json:"client_name"`
+	RedirectURIs []string `json:"redirect_uris"`
+	Prefix       string   `json:"prefix"`
+	// Agent is the agent of a grant made before prefixes, or null.
+	Agent *string `json:"agent"`
+	// Agents are the agents the grant's sessions created.
+	Agents     []string   `json:"agents"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
 }
 
 func listOAuthGrants(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
-	rows, err := pool.Query(r.Context(), `SELECT g.id, g.client_id, c.client_name, c.redirect_uris, g.agent, g.created_at, g.last_used_at, g.revoked_at
+	rows, err := pool.Query(r.Context(), `SELECT g.id, g.client_id, c.client_name, c.redirect_uris, COALESCE(g.prefix, g.agent || '-'), g.agent,
+			ARRAY(SELECT a.name FROM agents a WHERE a.oauth_grant = g.id ORDER BY a.name), g.created_at, g.last_used_at, g.revoked_at
 		FROM oauth_grants g JOIN oauth_clients c ON c.client_id = g.client_id ORDER BY g.id`)
 	if err != nil {
 		log.Printf("list oauth grants: %v", err)
@@ -157,7 +194,7 @@ func listOAuthGrants(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request)
 	grants := []oauthGrantView{}
 	for rows.Next() {
 		var g oauthGrantView
-		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectURIs, &g.Agent, &g.CreatedAt, &g.LastUsedAt, &g.RevokedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectURIs, &g.Prefix, &g.Agent, &g.Agents, &g.CreatedAt, &g.LastUsedAt, &g.RevokedAt); err != nil {
 			log.Printf("list oauth grants: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
@@ -173,8 +210,9 @@ func listOAuthGrants(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(grants)
 }
 
-// deleteOAuthGrant revokes a grant and deletes its tokens. The agent and its
-// other credentials stay. Repeating it succeeds.
+// deleteOAuthGrant revokes a grant, its tokens and the agents its sessions
+// created. A legacy agent and its other credentials stay. Repeating it
+// succeeds.
 func deleteOAuthGrant(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id < 1 {

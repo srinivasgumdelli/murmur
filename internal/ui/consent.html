@@ -19,7 +19,7 @@
     <div class="page-title">
       <div>
         <h1>Approve a login</h1>
-        <p>An MCP client asks to use Murmur's <code>/mcp</code> endpoint as an agent.</p>
+        <p>An MCP client asks to use Murmur's <code>/mcp</code> endpoint, with one agent per session.</p>
       </div>
     </div>
 
@@ -43,9 +43,9 @@
     </section>
     {{else}}
     {{with .Request}}
-    <section id="request" class="surface approve-card" aria-labelledby="request-title" data-request="{{.ID}}" data-checked-name="{{.AgentName}}" data-name-status="{{.NameStatus}}">
+    <section id="request" class="surface approve-card" aria-labelledby="request-title" data-request="{{.ID}}">
       <h2 id="request-title">Login from {{.ClientName}}</h2>
-      <p class="warning">Approve only a login you just started yourself. If you approve someone else's request, the code goes to their redirect address and they act as this agent.</p>
+      <p class="warning">Approve only a login you just started yourself. If you approve someone else's request, the code goes to their redirect address and they act as agents under this prefix.</p>
       <dl class="details">
         <dt>Client</dt><dd>{{.ClientName}}</dd>
         <dt>Client ID</dt><dd>{{.ClientID}}</dd>
@@ -54,26 +54,23 @@
         <dt>Started</dt><dd>{{.StartedAt}}</dd>
         <dt>Expires</dt><dd>{{.ExpiresAt}} ({{.ExpiresIn}})</dd>
       </dl>
-      <form id="name-check" method="get" action="/oauth/consent">
+      <form id="prefix-check" method="get" action="/oauth/consent">
         <input type="hidden" name="request" value="{{.ID}}">
-        <label for="agent-name">Agent name</label>
-        <p class="hint">The login acts as this agent on <code>/mcp</code>. Change it and choose Check to see whether it is new.</p>
+        <label for="agent-prefix">Name prefix</label>
+        <p class="hint">Every session of this login acts as its own agent named with this prefix, such as <code>{{.Prefix}}nimbus</code> for a session in a <code>nimbus</code> checkout. The prefix ends in <code>-</code>. Change it and choose Check.</p>
         <div class="form-row">
-          <input id="agent-name" name="name" value="{{.AgentName}}" autocomplete="off" spellcheck="false" required>
+          <input id="agent-prefix" name="prefix" value="{{.Prefix}}" autocomplete="off" spellcheck="false" required>
           <button class="button" type="submit">Check</button>
         </div>
       </form>
-      {{if eq .NameStatus "new"}}
-      <p id="name-status">New agent: approving creates <code>{{.AgentName}}</code>.</p>
-      {{else if eq .NameStatus "existing"}}
-      <p id="name-status" class="warning"><code>{{.AgentName}}</code> already exists.</p>
-      <label><input id="bind-existing" type="checkbox"> This login will act as the existing agent {{.AgentName}}</label>
+      {{if .PrefixNotice}}
+      <p id="prefix-status" class="error" role="alert">{{.PrefixNotice}}</p>
       {{else}}
-      <p id="name-status" class="error" role="alert">{{.NameNotice}}</p>
+      <p id="prefix-status">Sessions will act as agents named <code>{{.Prefix}}…</code>. A name another key, machine or login already uses is refused.</p>
       {{end}}
       <form id="decision" method="post" action="/oauth/consent">
         <label for="approve-key">Admin key</label>
-        <p class="hint">Approving creates or binds an identity, so it needs the admin key again. Denying does not.</p>
+        <p class="hint">Approving lets this client create agents under the prefix, so it needs the admin key again. Denying does not.</p>
         <div class="form-row">
           <input id="approve-key" type="password" autocomplete="off" spellcheck="false" required>
           <button id="approve-button" class="button button-primary" type="button">Approve</button>
