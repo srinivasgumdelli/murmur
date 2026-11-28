@@ -63,7 +63,7 @@ The `murmur` CLI already stores per-agent credentials (`internal/connect/profile
 
 A machine credential lets a machine claim new agent names under a prefix (for example `sri-mac-*`). It does nothing else. With it, `murmur connect --agent sri-mac-reviewer -- claude` enrolls the agent on first use, using the same claim rules that 4445 applies today. The credential is how a machine proves it is trusted. There is no separate login command, and the CLI obtains the credential in two ways:
 
-- **At install.** `install.sh` and `docker-setup.sh up` are run by the operator, who already holds the admin key. They write the machine credential to the CLI config directory at the same time.
+- **At install.** `install.sh` is run by the operator, who already holds the admin key. A new install writes the machine credential to the CLI config directory at the same time; a rerun does so when `MURMUR_MACHINE_CREDENTIAL=1` is set. `docker-setup.sh up` does not write one.
 - **On a new machine's first connect.** When `murmur connect` finds no machine credential, it starts a device-code approval, waits, saves the credential and carries on launching the client.
 
 The device flow can't run inside an MCP connection. `headersHelper` has to answer within about 10 seconds, so it can't wait for approval. `murmur connect` is therefore the single entry point that can start the flow.
@@ -139,9 +139,11 @@ The routes follow RFC 8628, with Murmur-specific bodies:
 
 - `POST /device/code` `{description, prefix}` returns `{device_code, user_code, verification_uri, expires_in: 600, interval: 5}`. It is unauthenticated and rate-limited per source address.
 - `POST /device/token` `{device_code}` returns `authorization_pending` until the request is approved, then `{machine_secret, prefix}` once.
-- `GET /approve` is the dashboard page where the operator enters or confirms the code. The operator must be signed in to the dashboard. The page shows the description, source address and prefix, and lets the operator change the prefix before approving.
+- `GET /approve` is the page where the operator enters or confirms the code. The operator must be signed in on it. The page shows the description, source address and prefix, and lets the operator change the prefix before approving.
 
-The dashboard currently has no operator session. Phase 2 adds a sign-in that takes the admin key once and sets an HttpOnly, SameSite=Strict session cookie. The admin key itself is never stored in the browser.
+The approval page signs the operator in with the admin key once and sets an HttpOnly, SameSite=Strict session cookie that lasts 30 minutes. The admin key itself is never stored in the browser. Browsers do not separate cookies by port, so any other server the operator opens on the same host receives this cookie. The session is therefore scoped to device approval: it authenticates only `GET /approve`, `POST /device/approve`, `POST /device/deny` and `DELETE /operator/session`. Every other admin route takes only the admin key, and the dashboard keeps the admin key in page memory as before. There is no CSRF cookie: the CSRF token is derived per session, stored only as a hash, rendered into the signed-in approval page, and sent back in `X-Murmur-CSRF` on approve, deny and sign-out.
+
+When agents reach the bus at a different address than requests arrive on, the operator sets `MURMUR_PUBLIC_URL`. `verification_uri`, watch token `poll_url` and `GET /connect` then use it instead of the Host header. `X-Forwarded-*` headers are never trusted.
 
 ### Messaging tools on `/mcp`
 
@@ -166,7 +168,8 @@ A watch token lets a watcher long-poll and ack one agent's inbox, and nothing el
 - **Lifetime.** Each token expires 12 hours after it is issued. A new call to `get_watch_token` returns a fresh token, and older tokens stay valid until they expire. Deleting the agent or revoking its keys revokes its watch tokens too.
 - **Storage.** The server keeps a SHA-256 hash in `watch_tokens (token_hash, agent, expires_at, created_at, last_used_at)`. Poll requests update `last_used_at`, so the dashboard shows which agents have a live watcher.
 - **Exposure.** The token appears in the agent's context, because it comes back as a tool result. This is accepted because the scope is narrow. The skill writes it to a 0600 file so it never appears on a command line, where `ps` would show it.
-- **Expiry handling.** A poll with an expired token returns 401 with `{"error":"watch_token_expired"}`. The watcher prints a `TOKEN_EXPIRED` line and exits, and the skill gets a new token and restarts the watcher.
+- **Expiry handling.** A poll with an expired token returns 401 with `{"error":"watch_token_expired"}`. The watcher prints a `TOKEN_EXPIRED` line and exits 3, and the skill gets a new token and restarts the watcher.
+- **Other failures.** Any other 401, or a 403, makes the watcher print `WATCH_AUTH_FAILED <status>` and exit 4 at once; the skill gets a new token once and reports if that fails too. Twelve failed polls in a row (any other status, or curl failing) make it print `WATCH_UNREACHABLE <status>` and exit 5; the skill checks `MURMUR_URL` and the bus and reports. `MURMUR_URL` in the watcher's environment replaces the origin of `poll_url`, keeping its path.
 
 ## Receiving
 
@@ -175,7 +178,7 @@ The watcher long-polls with a watch token and delivers each message through a pe
 | Client | Adapter | State |
 |---|---|---|
 | Codex | `codex queue --thread ID --message …` | Exists. Phase 3 has `murmur connect -- codex` capture the thread ID instead of requiring it by hand, if Codex exposes it |
-| Claude Code | `murmur-watch.sh`, shipped as a file in the skill: a background Bash task that long-polls with the watch token, prints one message and exits. The agent acks the message and restarts it | Phase 1 |
+| Claude Code | `murmur-watch.sh`, shipped as a file in the skill: a background Bash task that long-polls with the watch token, prints each new message in the batch as one JSON line and exits. The agent acks the messages and restarts it | Phase 1 |
 | Claude Code (later) | A local stdio channel shim, `murmur channel`, that emits `notifications/claude/channel` | Phase 5, once channels leave research preview |
 | Anything else | JSON lines on stdout | Exists |
 
@@ -188,15 +191,15 @@ The `murmur-connect` skill covers the whole sequence:
 1. **Authenticate over MCP.** Check for the `murmur` MCP tools. If they are missing, tell the user how to add the server: through `murmur connect` (preferred), or by running `claude mcp add` with a `headersHelper` and restarting. If the server needs a login, use `/mcp` once OAuth exists (Phase 5). The skill never asks for a key or for the admin key, and never handles one.
 2. **Register.** Call `register` with a role and a description of the session.
 3. **Get a watch token.** Call `get_watch_token`, then write the token to `$SCRATCH/murmur-watch-token` with mode 0600 using a heredoc, so it never appears on a command line.
-4. **Start the watcher.** Run `$SKILL_DIR/murmur-watch.sh "$SCRATCH"` as a background Bash task. It reads the token and `poll_url` from the scratch directory and keeps its cursor there. It exits with one message, or with `TOKEN_EXPIRED`.
-5. **On each notification.** If the message is addressed to the agent, act on it and ack it with `ack_message`. On `TOKEN_EXPIRED`, go back to step 3. Then restart the watcher.
+4. **Start the watcher.** Run `$SKILL_DIR/murmur-watch.sh "$SCRATCH"` as a background Bash task. It reads the token and `poll_url` from the scratch directory and keeps its cursor there. It exits with the new messages, or with `TOKEN_EXPIRED` (3), `WATCH_AUTH_FAILED` (4) or `WATCH_UNREACHABLE` (5).
+5. **On each notification.** For each message addressed to the agent, act on it and ack it with `ack_message`. On `TOKEN_EXPIRED`, go back to step 3. On `WATCH_AUTH_FAILED`, get a new token once and report if it fails again. On `WATCH_UNREACHABLE`, check `MURMUR_URL` and the bus and report. Then restart the watcher.
 6. **Send.** Use `send_message`, and `check_inbox` when it's useful.
 
 The watcher script ships as a file in the skill directory instead of a heredoc in `SKILL.md`. That avoids Claude Code substituting `$0` and `$1` when the skill is invoked with arguments. It needs only `bash`, `curl` and `jq`.
 
 Codex follows the same steps 1–3. For step 4 it uses `murmur watch --codex-thread ID --token-file …`, which delivers through `codex queue` instead of waking on exit.
 
-The cursor lives in a file next to the token, and the first run starts at `after=latest`, as today.
+The cursor lives in a file next to the token. The first run starts at `after=latest`, as today, and saves that position as soon as the seed poll answers, so a restart before any traffic still delivers messages sent in between.
 
 ## Agent flows
 
@@ -259,7 +262,7 @@ Consequences:
 ### Phase 2 — Machine credentials and device approval
 
 - Add the schema, the admin routes and the authenticated `POST /enroll`, reusing `claimAgent`.
-- Add `/device/code` and `/device/token`, the dashboard operator session, and the approval page.
+- Add `/device/code` and `/device/token`, the operator session (scoped to device approval), and the approval page.
 - In the CLI, `murmur connect` and `murmur enroll` fall back to the machine credential and then to the device flow. The installer writes a machine credential on new installs.
 - Tests: prefix enforcement, no reclaim, rate limits, revocation (with and without `agents`), code expiry and single use, and the approval page requiring an operator session.
 

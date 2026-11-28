@@ -149,17 +149,25 @@ For a standalone watcher, run `murmur watch` inside the same agent container wit
 
 A machine credential lets a machine claim new agent names under a prefix, such as `sri-mac-*`. It cannot reclaim existing names, issue keys for other names, delete agents or read admin views. With one saved, `murmur connect` enrolls a new agent name on first use, with no admin key on the machine.
 
-- **Operator installs.** `install.sh` and `docker-setup.sh up` run with the admin key and write the credential to the CLI config directory.
-- **New machine.** When `murmur connect` finds no machine credential, it prints `Approve this machine at <url>: code ABCD-1234` and waits. An operator approves the code on the approval page, which requires a dashboard operator session. The CLI saves the credential and launches the client. The flow runs only in `murmur connect`, because an MCP `headersHelper` must answer within about 10 seconds.
-- **Revoke.** `DELETE /machine-credentials/{id}` stops new claims from that machine. Add `?agents=true` to revoke its agents too. The dashboard lists machines with a revoke button.
+- **Operator installs.** Only `install.sh` writes the credential, to the CLI config directory, using the admin key it already holds. A new install always does; a rerun does when `MURMUR_MACHINE_CREDENTIAL=1` is set. `docker-setup.sh up` does not write one.
+- **New machine.** When `murmur connect` finds no machine credential, it first checks that the agent name starts with the prefix it will request, then prints `Approve this machine at <url>: code ABCD-1234` and waits. An operator approves the code on `/approve`. The CLI saves the credential and launches the client. The flow runs only in `murmur connect`, because an MCP `headersHelper` must answer within about 10 seconds.
+- **Revoke.** Revocation is through the API: `DELETE /machine-credentials/{id}` with the admin key stops new claims from that machine. Add `?agents=true` to revoke its agents too; names an admin has reclaimed are left alone. `GET /machine-credentials` lists credentials and their IDs.
+
+### Operator reference
+
+- **Approval page and sign-in.** `/approve` asks for the admin key once and sets a session cookie that lasts 30 minutes. The session covers only device approval: `GET /approve`, `POST /device/approve`, `POST /device/deny` and `DELETE /operator/session`. Every other admin route, including `POST /keys`, `DELETE /agents/{name}`, `/machine-credentials` and the admin view of `GET /agents`, takes only the admin key. Browsers send a cookie to every port on the same host, so another local server the operator opens would receive it; the narrow scope and short lifetime keep that from granting full admin access. Approve and deny also need the session's CSRF token, which the signed-in page carries and sends in `X-Murmur-CSRF`. No cookie holds it.
+- **Create a credential.** `POST /machine-credentials` with the admin key and the body `{"prefix":"ci-runner-","description":"CI runner 1"}`. The response `{id, secret}` shows the secret once. Save it as the machine's credential file or hand it to that machine's operator.
+- **List and revoke.** `GET /machine-credentials` and `DELETE /machine-credentials/{id}`, optionally with `?agents=true`.
+- **Installer reruns.** `MURMUR_MACHINE_CREDENTIAL=1 bash murmur-install.sh` creates a machine credential on an existing install.
+- **Public URL.** Set `MURMUR_PUBLIC_URL` (for example `https://murmur.example:4444`) when agents reach the bus at a different address than requests arrive on. `GET /connect`, watch token `poll_url` and the device approval link then use it. Murmur never trusts `X-Forwarded-*` headers for this.
 
 Moat sandboxes and containers that mount only an agent profile do not get the machine credential. The 4445 enrollment path and `murmur enroll` with the admin key are unchanged.
 
 ## MCP messaging tools and watch tokens
 
-`/mcp` serves `register`, `send_message`, `check_inbox`, `ack_message` and `get_watch_token`, next to the memory tools. The agent name comes from the credential. An MCP client that already authenticates with the agent key needs no other login.
+`/mcp` serves `register`, `send_message`, `check_inbox`, `ack_message`, `list_agents` and `get_watch_token`, next to the memory tools. The agent name comes from the credential. An MCP client that already authenticates with the agent key needs no other login.
 
-Receiving uses a watch token, so the watcher holds no agent key. The `murmur-connect` skill calls `get_watch_token`, writes the JSON result (`{token, agent, poll_url, expires_at}`) to a private scratch file, and starts `murmur-watch.sh` as a background Bash task. The token can poll and ack only for its own agent and expires after 12 hours. An expired token gets HTTP 401 with `{"error":"watch_token_expired"}`, and the script prints `TOKEN_EXPIRED` so the agent can fetch a new one. Deleting an agent revokes its tokens.
+Receiving uses a watch token, so the watcher holds no agent key. The `murmur-connect` skill calls `get_watch_token`, writes the JSON result (`{token, agent, poll_url, expires_at}`) to a private scratch file, and starts `murmur-watch.sh` as a background Bash task. The token can poll and ack only for its own agent and expires after 12 hours. An expired token gets HTTP 401 with `{"error":"watch_token_expired"}`, and the script prints `TOKEN_EXPIRED` and exits 3 so the agent can fetch a new one. Any other 401 or a 403 prints `WATCH_AUTH_FAILED <status>` and exits 4. Twelve failed polls in a row (any other status, or curl failing) print `WATCH_UNREACHABLE <status>` and exit 5. `MURMUR_URL` in the watcher's environment replaces the origin of `poll_url`. Deleting an agent revokes its tokens.
 
 For a Codex watcher, use the same token file with the CLI:
 

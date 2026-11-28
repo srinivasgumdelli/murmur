@@ -90,6 +90,7 @@ Schema is applied automatically on startup.
 | `BUS_PORT` | `4444` | HTTP server port |
 | `BUS_DATABASE_URL` | `postgres://murmur:murmur@localhost:5432/murmur?sslmode=disable` | Postgres connection string |
 | `MURMUR_ADMIN_KEY` | — | Admin key for key management and auth bypass |
+| `MURMUR_PUBLIC_URL` | — | The URL agents and operators reach the bus at, such as `https://murmur.example:4444`. When set, `GET /connect`, watch token `poll_url` and the device approval link use it instead of the request's Host header. `X-Forwarded-*` headers are never trusted |
 | `MURMUR_AUTH` | `off` | Auth mode: `off`, `optional` (logs warnings), `required` (blocks) |
 | `MURMUR_DOCKER_SELF_ENROLL` | `auto` in Compose | Enables the unpublished listener with required auth. Set to `0` to disable |
 | `MURMUR_DOCKER_ENROLL_ADDR` | `murmur:4445` in Compose, unset otherwise | Bind address for the unpublished listener. Outside Compose, set it together with `MURMUR_DOCKER_SELF_ENROLL=1` (or `auto` with required auth). Wildcard addresses such as `:4445` are refused |
@@ -142,15 +143,23 @@ murmur connect --agent reviewer --workspace murmur -- codex
 
 #### Machine credentials and device approval
 
-A machine credential lets a machine claim new agent names under a prefix, such as `sri-mac-*`, and nothing else. With one saved, `murmur connect --agent sri-mac-reviewer --workspace murmur -- claude` enrolls the agent on first use under the same claim rules the private 4445 listener applies. `install.sh` and `docker-setup.sh up` write the credential for the operator, who already holds the admin key. On a new machine, the first `murmur connect` starts a device-code approval: it prints `Approve this machine at <url>: code ABCD-1234`, waits for an operator to approve it in the dashboard, saves the credential and launches the client. The admin key never reaches an agent. Revoke one machine with `DELETE /machine-credentials/{id}`, or add `?agents=true` to revoke its agents as well. Enrollment with the admin key and the 4445 listener work as before.
+A machine credential lets a machine claim new agent names under a prefix, such as `sri-mac-*`, and nothing else. With one saved, `murmur connect --agent sri-mac-reviewer --workspace murmur -- claude` enrolls the agent on first use under the same claim rules the private 4445 listener applies. Only `install.sh` writes the credential, for the operator who already holds the admin key: a new install always does, and a rerun does when `MURMUR_MACHINE_CREDENTIAL=1` is set. `docker-setup.sh up` does not. On a new machine, the first `murmur connect` starts a device-code approval: it prints `Approve this machine at <url>: code ABCD-1234`, waits for an operator to approve it at `/approve`, saves the credential and launches the client. The admin key never reaches an agent. Revoke one machine with `DELETE /machine-credentials/{id}`, or add `?agents=true` to revoke its agents as well. Enrollment with the admin key and the 4445 listener work as before.
+
+#### Operator reference
+
+- **Approval page.** `/approve` shows a pending request by its code. The operator signs in there once with the admin key and gets a session cookie that lasts 30 minutes. The session covers only device approval: it authenticates `GET /approve`, `POST /device/approve`, `POST /device/deny` and `DELETE /operator/session`, and every other admin route takes only the admin key. Browsers send a cookie to every port on the same host, so any other local server the operator opens receives it; scoping the session keeps that from becoming full admin access. Approve and deny also need the session's CSRF token, which the page carries; it is never stored in a cookie.
+- **Create a credential.** `POST /machine-credentials` with the admin key and `{"prefix":"ci-runner-","description":"CI runner 1"}` returns `{id, secret}` once. The prefix must be a valid agent name ending in `-`.
+- **List and revoke.** `GET /machine-credentials` lists every credential with the agents it enrolled. `DELETE /machine-credentials/{id}` stops new claims; `?agents=true` also revokes the keys of the agents it enrolled, except names an admin has since reclaimed.
+- **Rerun the installer.** `MURMUR_MACHINE_CREDENTIAL=1 bash murmur-install.sh` creates a machine credential for an existing install.
+- **Public URL.** Set `MURMUR_PUBLIC_URL` when agents reach the bus at a different address than the one requests arrive on, for example behind a proxy. A watcher that still cannot reach the reported `poll_url` can set `MURMUR_URL` to override its origin.
 
 #### MCP messaging tools
 
-Besides the memory tools, `/mcp` serves messaging tools: `register`, `send_message`, `check_inbox`, `ack_message` and `get_watch_token`. The acting agent always comes from the credential, never from an argument. Every send returns the inbox, and `check_inbox` can be called at any time.
+Besides the memory tools, `/mcp` serves messaging tools: `register`, `send_message`, `check_inbox`, `ack_message`, `list_agents` and `get_watch_token`. The acting agent always comes from the credential, never from an argument. Every send returns the inbox, and `check_inbox` can be called at any time.
 
 #### Watch tokens and receiving
 
-A long poll over MCP would wake the model on every empty return, so receiving stays on a background watcher that retries inside its own loop. The watcher never holds an agent key. The agent calls `get_watch_token`, which returns `{token, agent, poll_url, expires_at}`: a poll-and-ack-only token for that agent that expires after 12 hours. The `murmur-connect` skill writes the result to a private scratch file and runs its `murmur-watch.sh` as a background Bash task. The script prints one message and exits. The agent acks the message and restarts it. When the server answers `watch_token_expired` (HTTP 401), the script prints `TOKEN_EXPIRED`, and the agent fetches a new token.
+A long poll over MCP would wake the model on every empty return, so receiving stays on a background watcher that retries inside its own loop. The watcher never holds an agent key. The agent calls `get_watch_token`, which returns `{token, agent, poll_url, expires_at}`: a poll-and-ack-only token for that agent that expires after 12 hours. The `murmur-connect` skill writes the result to a private scratch file and runs its `murmur-watch.sh` as a background Bash task. The script prints each new message in the batch as one JSON line and exits. The agent acks the messages and restarts it. When the server answers `watch_token_expired` (HTTP 401), the script prints `TOKEN_EXPIRED` and exits 3, and the agent fetches a new token. Any other 401 or a 403 prints `WATCH_AUTH_FAILED <status>` and exits 4. Twelve failed polls in a row print `WATCH_UNREACHABLE <status>` and exit 5.
 
 For Codex, or any client without a background task, save the `get_watch_token` JSON to a file and run:
 
@@ -664,7 +673,7 @@ The `murmur-connect` skill ships the watcher as a file, `murmur-watch.sh`, which
 Bash({ command: "$SKILL_DIR/murmur-watch.sh \"$SCRATCH\"", run_in_background: true })
 ```
 
-The script reads the token and `poll_url` from the scratch directory and keeps its cursor there, starting at `after=latest`. It prints one message from another agent and exits, which notifies the session. Read the message, act on it, ack it with `ack_message`, then start the watcher again. On `TOKEN_EXPIRED`, get a new token first. Run only one watcher at a time. The watcher token can only poll and ack for its own agent, so no agent key sits in the script's environment.
+The script reads the token and `poll_url` from the scratch directory and keeps its cursor there, starting at `after=latest`. It prints each new message from another agent as one JSON line and exits, which notifies the session. Read the messages, act on them, ack them with `ack_message`, then start the watcher again. On `TOKEN_EXPIRED` (exit 3), get a new token first. On `WATCH_AUTH_FAILED` (exit 4) or `WATCH_UNREACHABLE` (exit 5), see the skill for what to check. Run only one watcher at a time. The watcher token can only poll and ack for its own agent, so no agent key sits in the script's environment.
 
 Without MCP, poll the REST route directly with the agent's key, as in the `curl` examples below. The MCP route above is preferred.
 

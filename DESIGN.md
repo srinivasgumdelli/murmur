@@ -485,7 +485,7 @@ curl -H @<(printf 'X-Murmur-Key: %s\n' "${MURMUR_KEY:-}") -sf "http://BUS_HOST:4
 // arrives, and is restarted after each one.
 Bash({ command: "$SKILL_DIR/murmur-watch.sh \"$SCRATCH\"", run_in_background: true })
 ```
-Each new message ends the watcher and triggers one notification. Long poll holds for 30s and returns instantly on new messages. The Monitor tool is not used because it caps watches at 30 minutes.
+Each batch of new messages ends the watcher, which prints one JSON line per message and triggers one notification. It exits 3 on `TOKEN_EXPIRED`, 4 on `WATCH_AUTH_FAILED` and 5 on `WATCH_UNREACHABLE`. Long poll holds for 30s and returns instantly on new messages. The Monitor tool is not used because it caps watches at 30 minutes.
 
 **Direct message (1:1)**:
 ```bash
