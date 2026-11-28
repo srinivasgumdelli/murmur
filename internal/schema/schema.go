@@ -162,7 +162,8 @@ CREATE TABLE IF NOT EXISTS watch_tokens (
 CREATE INDEX IF NOT EXISTS idx_watch_tokens_agent ON watch_tokens (agent);
 -- Native MCP OAuth: Murmur is the authorization server for /mcp. Clients
 -- register dynamically, an operator approves each login on the consent
--- page, and one grant binds a client to one agent. Codes and tokens are
+-- page, and a grant authorizes the client (one agent per grant at first,
+-- a name prefix since session identity, below). Codes and tokens are
 -- stored only as SHA-256 hashes.
 CREATE TABLE IF NOT EXISTS oauth_clients (
     client_id     TEXT PRIMARY KEY,
