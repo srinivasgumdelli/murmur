@@ -298,12 +298,25 @@ func suggestOAuthPrefix(clientName string) string {
 }
 
 // oauthPrefixNotice explains why a prefix cannot be approved, or returns ""
-// for a valid one. Prefixes follow the machine-credential rules.
-func oauthPrefixNotice(prefix string) string {
-	if validMachinePrefix(prefix) {
-		return ""
+// for a valid one. Prefixes follow the machine-credential rules, and only
+// one live grant may hold a prefix: none may equal, contain or be contained
+// in another live grant's prefix.
+func oauthPrefixNotice(ctx context.Context, db keyLookup, prefix string) (string, error) {
+	if !validMachinePrefix(prefix) {
+		return "A prefix must be a valid agent name of at most 64 characters that ends in '-', such as sri-claude-, and cannot stand for system.", nil
 	}
-	return "A prefix must be a valid agent name of at most 64 characters that ends in '-', such as sri-claude-, and cannot stand for system."
+	var other string
+	err := db.QueryRow(ctx, `SELECT COALESCE(g.prefix, g.agent || '-') FROM oauth_grants g
+		WHERE `+oauthGrantLiveSQL+` AND (strpos(lower(COALESCE(g.prefix, g.agent || '-')), lower($1)) > 0
+			OR strpos(lower($1), lower(COALESCE(g.prefix, g.agent || '-'))) > 0)
+		ORDER BY g.id LIMIT 1`, prefix).Scan(&other)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "Another live login uses the prefix " + other + ", which overlaps " + prefix + ". Choose another prefix, or revoke that login first.", nil
 }
 
 // oauthConsentPage shows a sign-in form, or a pending login for the
@@ -358,7 +371,11 @@ func oauthConsentPage(pool *pgxpool.Pool, authMode, adminKey string) http.Handle
 		} else {
 			req.Prefix = suggestOAuthPrefix(req.ClientName)
 		}
-		req.PrefixNotice = oauthPrefixNotice(req.Prefix)
+		if req.PrefixNotice, err = oauthPrefixNotice(r.Context(), pool, req.Prefix); err != nil {
+			log.Printf("oauth consent: check prefix: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 		page.Request = &req
 		ui.RenderConsent(w, http.StatusOK, page)
 	}
@@ -368,6 +385,10 @@ var (
 	errOAuthRequestNotFound   = errors.New("no login request has this ID")
 	errOAuthRequestNotPending = errors.New("this login request was already approved or denied, or has expired")
 )
+
+type oauthPrefixConflict struct{ notice string }
+
+func (e *oauthPrefixConflict) Error() string { return e.notice }
 
 // decideOAuthConsent approves or denies a pending login, once. Like
 // decideDevice, it takes the admin key in a key header, or an operator
@@ -410,11 +431,10 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 			return
 		}
 		req.Prefix = strings.TrimSpace(req.Prefix)
-		if approve {
-			if notice := oauthPrefixNotice(req.Prefix); notice != "" {
-				http.Error(w, notice, http.StatusBadRequest)
-				return
-			}
+		if approve && !validMachinePrefix(req.Prefix) {
+			notice, _ := oauthPrefixNotice(r.Context(), pool, req.Prefix)
+			http.Error(w, notice, http.StatusBadRequest)
+			return
 		}
 
 		var redirectTo string
@@ -441,7 +461,18 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 			}
 
 			// The grant authorizes the prefix. Each MCP session claims its
-			// own agent under it on first use.
+			// own agent under it when it registers. Serialize approvals so
+			// two cannot take overlapping prefixes at once.
+			if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtext('murmur-oauth-prefixes'))`); err != nil {
+				return err
+			}
+			notice, err := oauthPrefixNotice(r.Context(), tx, req.Prefix)
+			if err != nil {
+				return err
+			}
+			if notice != "" {
+				return &oauthPrefixConflict{notice}
+			}
 			var grantID int64
 			if err := tx.QueryRow(r.Context(), `INSERT INTO oauth_grants (client_id, prefix) VALUES ($1, $2) RETURNING id`,
 				clientID, req.Prefix).Scan(&grantID); err != nil {
@@ -464,6 +495,9 @@ func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve b
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		case errors.Is(err, errOAuthRequestNotPending):
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		case errors.As(err, new(*oauthPrefixConflict)):
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		case err != nil:

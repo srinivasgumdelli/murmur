@@ -218,10 +218,15 @@ func deleteOAuthGrant(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// reapOAuth removes stale OAuth rows: requests decided or expired more than
-// a day ago, expired tokens, and clients that registered over 30 days ago
+// reapOAuth revokes abandoned grants and removes stale OAuth rows: requests
+// decided or expired more than a day ago, expired tokens, and clients that registered over 30 days ago
 // and hold no grant or pending request.
 func reapOAuth(ctx context.Context, pool *pgxpool.Pool) error {
+	// A grant with no usable refresh token is abandoned: mark it revoked,
+	// so its agents can be taken back by a login with its prefix.
+	if _, err := pool.Exec(ctx, `UPDATE oauth_grants g SET revoked_at = now() WHERE g.revoked_at IS NULL AND NOT `+oauthGrantLiveSQL); err != nil {
+		return err
+	}
 	if _, err := pool.Exec(ctx, `DELETE FROM oauth_requests
 		WHERE expires_at < now() - interval '1 day' OR decided_at < now() - interval '1 day'`); err != nil {
 		return err

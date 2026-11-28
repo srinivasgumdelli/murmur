@@ -100,6 +100,12 @@ func (b *messagingBus) clientSession(client *mcp.Client, token string) *mcp.Clie
 	return session
 }
 
+// enter registers session with its default name and returns the name.
+func (b *messagingBus) enter(session *mcp.ClientSession) string {
+	b.t.Helper()
+	return decodeJSON[model.Agent](b.t, b.call(session, "register", map[string]any{"role": "coding-agent"}, false)).Name
+}
+
 func (b *messagingBus) watchAgent(session *mcp.ClientSession) string {
 	b.t.Helper()
 	return decodeJSON[watchTokenOutput](b.t, b.call(session, "get_watch_token", nil, false)).Agent
@@ -191,10 +197,14 @@ func TestSessionIdentity(t *testing.T) {
 		b.t = t
 		first := b.rootsSession(token, "file:///work/orbit")
 		second := b.rootsSession(token, "file:///elsewhere/orbit")
-		if got := b.watchAgent(first); got != "sri-claude-orbit" {
+		if got := b.enter(first); got != "sri-claude-orbit" || b.watchAgent(first) != got {
 			t.Fatalf("first session acts as %s", got)
 		}
-		if text := b.call(second, "check_inbox", nil, true); text != errSessionNameInUse.Error() {
+		// Identity tools never bind by themselves.
+		if text := b.call(second, "check_inbox", nil, true); text != errSessionNotRegistered.Error() {
+			t.Fatalf("unregistered error %q", text)
+		}
+		if text := b.call(second, "register", map[string]any{"role": "reviewer"}, true); text != errSessionNameInUse.Error() {
 			t.Fatalf("collision error %q", text)
 		}
 		out := decodeJSON[model.Agent](t, b.call(second, "register", map[string]any{"role": "reviewer", "name": "Orbit Review"}, false))
@@ -240,8 +250,8 @@ func TestSessionIdentity(t *testing.T) {
 				case "memory_put":
 					args = map[string]any{"scope": "workspace:x", "body": "b"}
 				}
-				if text := b.call(s, tool, args, true); text != errSessionNeedsName.Error() {
-					t.Fatalf("%s without roots: %q", tool, text)
+				if text := b.call(s, tool, args, true); text != errSessionNotRegistered.Error() {
+					t.Fatalf("%s before register: %q", tool, text)
 				}
 			}
 			if text := b.call(s, "register", map[string]any{"role": "coding-agent"}, true); text != errSessionNeedsName.Error() {
@@ -273,7 +283,7 @@ func TestSessionIdentity(t *testing.T) {
 		var again *mcp.ClientSession
 		eventually(t, "the closed session to release its name", func() bool {
 			s := b.rootsSession(token, "file:///work/comet")
-			result, err := s.CallTool(ctx, &mcp.CallToolParams{Name: "get_watch_token"})
+			result, err := s.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent"}})
 			if err == nil && !result.IsError {
 				again = s
 				return true
@@ -284,14 +294,13 @@ func TestSessionIdentity(t *testing.T) {
 		if got := b.watchAgent(again); got != "sri-claude-comet" {
 			t.Fatalf("reconnected session acts as %s", got)
 		}
-		var description *string
-		if err := pool.QueryRow(ctx, `SELECT description FROM agents WHERE name = 'sri-claude-comet'`).Scan(&description); err != nil ||
-			description == nil || *description != "comet work" {
-			t.Fatalf("reconnect lost the profile: %v %v", description, err)
+		// Same agent, not a new one.
+		if g := b.agentGrant("sri-claude-comet"); g == nil || *g != grantID {
+			t.Fatalf("reconnected agent grant %v", g)
 		}
 		// A name set with register needs register again after reconnecting.
 		back := b.rootsSession(token, "file:///work/comet-two")
-		if got := b.watchAgent(back); got != "sri-claude-comet-two" {
+		if got := b.enter(back); got != "sri-claude-comet-two" {
 			t.Fatalf("reconnected renamed session acts as %s", got)
 		}
 		eventually(t, "the renamed session to release its name", func() bool {
@@ -347,14 +356,17 @@ func TestSessionIdentity(t *testing.T) {
 		b := *b
 		b.t = t
 		s := b.rootsSession(token, "file:///work/doomed")
-		if got := b.watchAgent(s); got != "sri-claude-doomed" {
+		if got := b.enter(s); got != "sri-claude-doomed" {
 			t.Fatalf("acts as %s", got)
 		}
 		if status, body := b.rest(http.MethodDelete, "/agents/sri-claude-doomed", messagingTestAdmin, ""); status != http.StatusOK {
 			t.Fatalf("delete: %d %s", status, body)
 		}
-		if text := b.call(s, "check_inbox", nil, true); !strings.Contains(text, "reserved") {
+		if text := b.call(s, "check_inbox", nil, true); text != errSessionAgentNotOwned.Error() {
 			t.Fatalf("deleted agent: %q", text)
+		}
+		if text := b.call(s, "register", map[string]any{"role": "coding-agent"}, true); !strings.Contains(text, "reserved") {
+			t.Fatalf("re-register deleted agent: %q", text)
 		}
 	})
 
@@ -363,7 +375,7 @@ func TestSessionIdentity(t *testing.T) {
 		b.t = t
 		_, legacyToken := b.grant("murmur-cld-", "murmur-cld")
 		s := b.rootsSession(legacyToken, "file:///Users/sri/Repos/murmur")
-		if got := b.watchAgent(s); got != "murmur-cld-murmur" {
+		if got := b.enter(s); got != "murmur-cld-murmur" {
 			t.Fatalf("legacy grant default %s", got)
 		}
 		out := decodeJSON[model.Agent](t, b.call(s, "register", map[string]any{"role": "coding-agent", "name": ""}, false))
@@ -439,6 +451,146 @@ func TestSessionIdentity(t *testing.T) {
 		}
 		if resp := init(fresh, id, `{"jsonrpc":"2.0","method":"notifications/initialized"}`); resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("refreshed token on the session: %d", resp.StatusCode)
+		}
+	})
+}
+
+func sessionTestBus(t *testing.T, ctx context.Context) *messagingBus {
+	t.Helper()
+	return startMessagingBus(t, ctx, messagingTestPool(t, ctx), nil)
+}
+
+func TestSessionIdleTakeover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	limit := sessionIdleLimit
+	sessionIdleLimit = 200 * time.Millisecond
+	b := sessionTestBus(t, ctx)
+	sessionIdleLimit = limit
+	_, token := b.grant("idle-", "")
+
+	old := b.rootsSession(token, "file:///w/orbit")
+	if got := b.enter(old); got != "idle-orbit" {
+		t.Fatalf("old session %s", got)
+	}
+	fresh := b.rootsSession(token, "file:///w/orbit")
+	// While the holder is active, the name is in use.
+	if text := b.call(fresh, "register", map[string]any{"role": "coding-agent"}, true); text != errSessionNameInUse.Error() {
+		t.Fatalf("active holder: %q", text)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := b.enter(fresh); got != "idle-orbit" || b.watchAgent(fresh) != "idle-orbit" {
+		t.Fatalf("takeover got %s", got)
+	}
+	for _, tool := range []string{"check_inbox", "get_watch_token"} {
+		if text := b.call(old, tool, nil, true); text != errSessionTakenOver.Error() {
+			t.Fatalf("old session %s: %q", tool, text)
+		}
+	}
+	// The old session registers anew under another name.
+	out := decodeJSON[model.Agent](t, b.call(old, "register", map[string]any{"role": "coding-agent", "name": "orbit-2"}, false))
+	if out.Name != "idle-orbit-2" || b.watchAgent(old) != "idle-orbit-2" {
+		t.Fatalf("old session re-registered %+v", out)
+	}
+	// Another grant's idle session never loses a name to it: the database
+	// refuses, and the holder keeps acting.
+	_, other := b.grant("idle-", "")
+	time.Sleep(300 * time.Millisecond)
+	if text := b.call(b.rootsSession(other, "file:///w/orbit"), "register", map[string]any{"role": "coding-agent"}, true); !strings.Contains(text, "belongs to another agent") {
+		t.Fatalf("other grant: %q", text)
+	}
+	if got := b.watchAgent(fresh); got != "idle-orbit" {
+		t.Fatalf("holder lost its name: %s", got)
+	}
+}
+
+func TestSessionRegisterRaces(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b := sessionTestBus(t, ctx)
+	pool := b.pool
+
+	t.Run("takeover from a revoked grant", func(t *testing.T) {
+		b := *b
+		b.t = t
+		oldGrant, oldToken := b.grant("race-", "")
+		holder := b.rootsSession(oldToken, "file:///w/prize")
+		b.enter(holder)
+		if _, err := pool.Exec(ctx, `UPDATE oauth_grants SET revoked_at = now() WHERE id = $1`, oldGrant); err != nil {
+			t.Fatal(err)
+		}
+		// The revoked grant's session still holds the name in memory. Two
+		// sessions of the next login race for it: exactly one wins.
+		_, token := b.grant("race-", "")
+		sessions := []*mcp.ClientSession{b.rootsSession(token, "file:///w/prize"), b.rootsSession(token, "file:///w/prize")}
+		texts := make([]string, 2)
+		failed := make([]bool, 2)
+		var wg sync.WaitGroup
+		for i, s := range sessions {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				result, err := s.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent"}})
+				if err != nil {
+					t.Errorf("register: %v", err)
+					return
+				}
+				texts[i], failed[i] = result.Content[0].(*mcp.TextContent).Text, result.IsError
+			}()
+		}
+		wg.Wait()
+		if failed[0] == failed[1] {
+			t.Fatalf("both sessions got the same outcome: %q %q", texts[0], texts[1])
+		}
+		for i := range texts {
+			if failed[i] && texts[i] != errSessionNameInUse.Error() {
+				t.Fatalf("loser got %q", texts[i])
+			}
+		}
+	})
+
+	t.Run("concurrent register on one session", func(t *testing.T) {
+		b := *b
+		b.t = t
+		_, token := b.grant("conc-", "")
+		s := b.rootsSession(token)
+		var wg sync.WaitGroup
+		for _, name := range []string{"one", "two", "three", "four"} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = s.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent", "name": name}})
+			}()
+		}
+		wg.Wait()
+		final := b.watchAgent(s)
+		// Every name but the final one is free for another session.
+		other := b.rootsSession(token)
+		for _, name := range []string{"one", "two", "three", "four"} {
+			result, err := other.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent", "name": name}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if held := "conc-"+name == final; result.IsError != held {
+				t.Fatalf("name %s (final %s): error %v", name, final, result.IsError)
+			}
+		}
+	})
+
+	t.Run("too long", func(t *testing.T) {
+		b := *b
+		b.t = t
+		// Only a prefix migrated from a long legacy name can get here:
+		// consent caps prefixes at 64 characters and names at 48.
+		long := strings.Repeat("p", 100) + "-"
+		_, token := b.grant(long, "")
+		s := b.rootsSession(token)
+		text := b.call(s, "register", map[string]any{"role": "coding-agent", "name": strings.Repeat("n", 48)}, true)
+		if !strings.Contains(text, "name too long") {
+			t.Fatalf("over-long name: %q", text)
+		}
+		if out := decodeJSON[model.Agent](t, b.call(s, "register", map[string]any{"role": "coding-agent", "name": "short"}, false)); out.Name != long+"short" {
+			t.Fatalf("short name %+v", out)
 		}
 	})
 }

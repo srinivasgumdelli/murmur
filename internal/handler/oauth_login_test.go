@@ -494,6 +494,10 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Identity comes from register; then the watch token.
+			if results[i], errs[i] = s.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent"}}); errs[i] != nil || results[i].IsError {
+				return
+			}
 			results[i], errs[i] = s.CallTool(ctx, &mcp.CallToolParams{Name: "get_watch_token"})
 		}()
 	}
@@ -840,6 +844,22 @@ func TestOAuthConsent(t *testing.T) {
 		if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM api_keys WHERE agent = 'alice'`).Scan(&keys); err != nil || keys != 1 {
 			t.Fatalf("alice has %d keys", keys)
 		}
+
+		// One live grant per prefix: no equal, containing or contained one.
+		next := b.startLogin(b.authorizeParams(clientID, redirect))
+		cookie, _ := b.signIn()
+		_, page := b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + next + "&prefix=alice-", cookie: cookie}, http.StatusOK)
+		if !strings.Contains(page, "Another live login uses the prefix alice-") {
+			t.Fatal("consent page does not flag a taken prefix")
+		}
+		for _, prefix := range []string{"alice-", "ALICE-", "lice-", "x-alice-", "alice-x-"} {
+			if _, out := b.decide("approve", map[string]any{"request": next, "prefix": prefix}, http.StatusConflict); !strings.Contains(out, "overlaps") {
+				t.Fatalf("prefix %s: %s", prefix, out)
+			}
+		}
+		// Revoking the grant frees its prefix.
+		b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE prefix = 'alice-'`)
+		b.approve(next, "alice-")
 	})
 
 	t.Run("expired request", func(t *testing.T) {
@@ -868,9 +888,13 @@ func (b *oauthLoginBus) mcpSession(token string, roots ...string) *mcp.ClientSes
 	return session
 }
 
-// toolAgent returns the agent a session acts as, from get_watch_token.
+// toolAgent registers session with its default name and returns the agent
+// it then acts as, from get_watch_token.
 func (b *oauthLoginBus) toolAgent(session *mcp.ClientSession) string {
 	b.t.Helper()
+	if result, err := session.CallTool(b.ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent"}}); err != nil || result.IsError {
+		b.t.Fatalf("register: %+v %v", result, err)
+	}
 	result, err := session.CallTool(b.ctx, &mcp.CallToolParams{Name: "get_watch_token"})
 	if err != nil || result.IsError {
 		b.t.Fatalf("get_watch_token: %+v %v", result, err)
@@ -1199,7 +1223,7 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	b := startOAuthLoginBus(t, ctx)
 	const redirect = "http://localhost:53682/callback"
 	clientID := b.register("Scope Client", redirect)
-	tokens := b.login(clientID, redirect, "scoped-")
+	tokens := b.login(clientID, redirect, "scoped-a-")
 	b.expectMCP(tokens.access, http.StatusOK)
 
 	// REST and admin routes refuse it in every auth mode.
@@ -1254,22 +1278,22 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	b.expect(oauthCall{method: http.MethodGet, path: "/messages", key: tokens.access}, http.StatusUnauthorized)
 
 	// A revoked grant, and a deleted agent, end its tokens.
-	fresh := b.login(clientID, redirect, "scoped-2-")
+	fresh := b.login(clientID, redirect, "scoped-b-")
 	b.expectMCP(fresh.access, http.StatusOK)
-	b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE prefix = 'scoped-2-'`)
+	b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE prefix = 'scoped-b-'`)
 	b.expectMCP(fresh.access, http.StatusUnauthorized)
 	// So does revoking it through the admin route.
-	gone := b.login(clientID, redirect, "scoped-3-")
+	gone := b.login(clientID, redirect, "scoped-c-")
 	b.expectMCP(gone.access, http.StatusOK)
 	var goneID int64
-	if err := b.pool.QueryRow(ctx, `SELECT id FROM oauth_grants WHERE prefix = 'scoped-3-'`).Scan(&goneID); err != nil {
+	if err := b.pool.QueryRow(ctx, `SELECT id FROM oauth_grants WHERE prefix = 'scoped-c-'`).Scan(&goneID); err != nil {
 		t.Fatal(err)
 	}
 	b.expect(oauthCall{method: http.MethodDelete, path: "/oauth/grants/" + strconv.FormatInt(goneID, 10), key: oauthLoginTestAdmin}, http.StatusNoContent)
 	b.expectMCP(gone.access, http.StatusUnauthorized)
 
 	// Any method on the exact /mcp path is authenticated.
-	if resp, _ := b.do(oauthCall{method: http.MethodHead, path: "/mcp", key: b.login(clientID, redirect, "scoped-head-").access}); resp.StatusCode == http.StatusUnauthorized {
+	if resp, _ := b.do(oauthCall{method: http.MethodHead, path: "/mcp", key: b.login(clientID, redirect, "scoped-d-").access}); resp.StatusCode == http.StatusUnauthorized {
 		t.Fatal("HEAD /mcp with a valid access token returned 401")
 	}
 
@@ -1279,7 +1303,7 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
 		b.expect(oauthCall{method: http.MethodGet, path: path, key: stale}, http.StatusOK)
 	}
-	renewed := b.login(clientID, redirect, "scoped-4-")
+	renewed := b.login(clientID, redirect, "scoped-e-")
 	resp, body := b.do(oauthCall{method: http.MethodPost, path: "/oauth/token", key: stale, contentType: "application/x-www-form-urlencoded",
 		body: url.Values{"grant_type": {"refresh_token"}, "refresh_token": {renewed.refresh}, "client_id": {clientID}}.Encode()})
 	if resp.StatusCode != http.StatusOK {
@@ -1291,7 +1315,7 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 		body: "grant_type=password&client_id=" + clientID}, http.StatusBadRequest)
 
 	// keyRevoked ends an expired token, so a long-lived request stops then.
-	live := b.login(clientID, redirect, "scoped-5-")
+	live := b.login(clientID, redirect, "scoped-f-")
 	p := principal{agent: "scoped-5", oauthTokenHash: hashKey(live.access)}
 	if revoked, err := keyRevoked(ctx, b.pool, p); err != nil || revoked {
 		t.Fatalf("live token keyRevoked = %v, %v", revoked, err)
