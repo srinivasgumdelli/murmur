@@ -77,7 +77,7 @@ The issuer, and every OAuth endpoint, is the bus's public origin: `MURMUR_PUBLIC
 |---|---|---|
 | Operator (admin key) | Approve logins, choose or reuse agent names, revoke grants | — |
 | Holder of an access token | Act as its agent on `/mcp` until it expires (1 hour) | Use REST routes, the dashboard, other agents or admin routes; get a new token without the refresh token |
-| Holder of a refresh token | Get new access tokens for its grant until it expires or is revoked | Reuse an old refresh token: reuse revokes the whole grant |
+| Holder of a refresh token | Get new access tokens for its grant until it expires or is revoked | Reuse an old refresh token: reuse revokes the whole grant, except a same-client reuse within 60 seconds, which is refused without revoking |
 | Any process that can reach the bus | Register a client; start an authorization request | Get a code without the operator approving with the admin key |
 | A captured operator-session cookie | View pending requests, deny, sign out (30 minutes) | Approve: approval needs the admin key in the form body |
 
@@ -97,13 +97,13 @@ The residual risk is the same as device approval's, and is accepted on the same 
 
 Custom schemes are refused. At authorization time the redirect URI must exactly match one the client registered, except that the port of a loopback redirect may vary.
 
-**Token theft.** Only SHA-256 hashes are stored. Access tokens last 1 hour and are bound by audience to the `/mcp` resource. Refresh tokens rotate on every use, and presenting an already-used refresh token revokes the grant (OAuth 2.1 §4.3.1).
+**Token theft.** Only SHA-256 hashes are stored. Access tokens last 1 hour and are bound by audience to the `/mcp` resource. Refresh tokens rotate on every use, and presenting an already-used refresh token revokes the grant (OAuth 2.1 §4.3.1), unless the same client presents it within 60 seconds of its rotation (see Flow step 7).
 
 ## Flow
 
 1. **Discovery.** The client sends `POST /mcp` without a token. Murmur answers `401` with `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource"`. That document (RFC 9728) names the resource (`<base>/mcp`) and the authorization server (`<base>`). `<base>/.well-known/oauth-authorization-server` (RFC 8414) lists the endpoints. Murmur also serves the same document at `/.well-known/openid-configuration` for clients that look there.
 2. **Registration.** The client posts its metadata to `/oauth/register` (RFC 7591). It is registered as a public client (`token_endpoint_auth_method: none`) after Murmur checks the redirect URI rules. Murmur also accepts a client ID metadata document, an HTTPS URL used as `client_id`, if the clients prefer it (see Open questions).
-3. **Authorization.** The client opens the browser at `/oauth/authorize?response_type=code&client_id=…&redirect_uri=…&code_challenge=…&code_challenge_method=S256&state=…&resource=<base>/mcp`. Murmur requires PKCE with `S256` and requires `resource` to equal its `/mcp` resource (RFC 8707). It stores a pending request for 10 minutes and redirects the browser to the consent page.
+3. **Authorization.** The client opens the browser at `/oauth/authorize?response_type=code&client_id=…&redirect_uri=…&code_challenge=…&code_challenge_method=S256&state=…&resource=<base>/mcp`. Murmur requires PKCE with `S256`. `resource`, when present, must equal its `/mcp` resource (RFC 8707), or the request fails with `invalid_target`; when absent it defaults to that resource. It stores a pending request for 10 minutes and redirects the browser to the consent page.
 4. **Consent.** `/oauth/consent?request=…` reuses the `/approve` page's sign-in, style and CSRF handling. It shows:
    - the client name;
    - the redirect URI;
@@ -119,11 +119,14 @@ Custom schemes are refused. At authorization time the redirect URI must exactly 
    Denying redirects with `error=access_denied`.
 5. **Token.** The client sends `POST /oauth/token` with `grant_type=authorization_code`, `code`, `code_verifier`, `client_id`, `redirect_uri` and `resource`. The code is single-use and valid for 60 seconds, and a second use revokes any tokens issued from it. The response is `{access_token: "mmo_…", token_type: "Bearer", expires_in: 3600, refresh_token: "mmr2_…", scope: "mcp"}`.
 6. **Use.** The client calls `/mcp` with `Authorization: Bearer mmo_…`. AuthMiddleware resolves it to the grant's agent, but only on `/mcp`; every other route refuses it with 401. MCP tools behave as they do for an agent key.
-7. **Refresh.** `grant_type=refresh_token` rotates the refresh token. Presenting a used refresh token revokes the grant. Refresh tokens expire after 30 days unused.
+7. **Refresh.** `grant_type=refresh_token` rotates the refresh token. Presenting a used refresh token revokes the grant, with one exception: when the same client presents it again within 60 seconds of its rotation, Murmur answers `invalid_grant` and leaves the grant alone. That covers two copies of one login (a Moat sandbox and its host sharing a keychain entry) refreshing at once. The successor pair is never sent again. Refresh tokens expire after 30 days unused.
 8. **Revocation.** The routes are:
    - `POST /oauth/revoke` (RFC 7009), for clients;
    - `GET /oauth/grants` and `DELETE /oauth/grants/{id}`, admin only;
-   - `revokeAgent`, which now also deletes the agent's grants, covering `DELETE /agents/{name}` and machine revocation.
+   - `revokeAgent`, which now also deletes the agent's grants, covering `DELETE /agents/{name}` and machine revocation;
+   - the `POST /keys` reclaim of a self-enrolled name, which also revokes the agent's grants.
+
+   Revoking a single grant deletes its OAuth tokens only. Watch tokens minted through it with `get_watch_token` stay valid until they expire, up to 12 hours, and can only poll and ack that agent's inbox. `DELETE /agents/{name}` revokes everything the agent holds.
 
 ## Data model
 
@@ -186,8 +189,8 @@ Expired requests, codes and tokens are deleted by the existing reaper.
 ## Compatibility
 
 - Agent keys, the admin key, machine secrets, watch tokens and operator sessions are unchanged. OAuth tokens get a new prefix (`mmo_`), and AuthMiddleware gives them their own branch, which resolves only on `/mcp`.
-- The `401` on `/mcp` gains a `WWW-Authenticate` header. Clients that send keys never see it.
-- The `/connect` instructions and the skills gain an "add by URL and log in" step, listed first for host clients when the bus is loopback or HTTPS.
+- Every `401` on `/mcp` gains a `WWW-Authenticate` header, including the answer to an invalid key, not only to a request without one. Clients that send a valid key never see it.
+- The `/connect` instructions and the skills gain an "add by URL and log in" step, listed first for host clients when OAuth is offered: required auth, an admin key, and a loopback or HTTPS origin.
 
 ## Implementation plan
 
@@ -200,7 +203,7 @@ Expired requests, codes and tokens are deleted by the existing reaper.
 
 ### Phase 2 — Authorize, consent and token (1½ days)
 
-- Implement `/oauth/authorize` (PKCE S256, `resource` required) and the consent page, reusing the `/approve` sign-in, CSRF and admin-key approval.
+- Implement `/oauth/authorize` (PKCE S256, `resource` checked and defaulting to `/mcp`) and the consent page, reusing the `/approve` sign-in, CSRF and admin-key approval.
 - Create or bind the agent, and issue a single-use code.
 - Implement `/oauth/token` for the code and refresh grants: rotation, reuse detection, and audience binding to `/mcp`.
 - Add the `mmo_` branch in AuthMiddleware, limited to `/mcp`.

@@ -147,13 +147,13 @@ Murmur is an OAuth 2.1 authorization server for `/mcp`, so Claude Code and Codex
 
 - **One grant, one agent.** Approval creates an agent, or binds to an existing one that is neither self-enrolled nor reserved, after a second confirmation. The access token acts as that agent.
 - **Approval needs the admin key** in the consent form body, like `POST /device/approve`. The operator session only views, denies or signs out.
-- **Scope.** Access tokens (`mmo_`, 1 hour) authenticate only `/mcp` and get 401 everywhere else. Refresh tokens (`mmr2_`, 30 days) are accepted only at `/oauth/token`, rotate on use, and revoke the grant if reused. Codes live 60 seconds and pending requests 10 minutes. Only SHA-256 hashes are stored.
+- **Scope.** Access tokens (`mmo_`, 1 hour) authenticate only `/mcp` and get 401 everywhere else. Refresh tokens (`mmr2_`, 30 days) are accepted only at `/oauth/token`, rotate on use, and revoke the grant if reused, except that the same client presenting a token again within 60 seconds of its rotation just gets `invalid_grant`, so concurrent refreshes from one login don't end it. Codes live 60 seconds and pending requests 10 minutes. Only SHA-256 hashes are stored.
 - **Redirects.** Only `http://localhost`, `http://127.0.0.1` and `http://[::1]` with any port, or `https://`. The consent page shows the exact redirect.
-- **Origins.** The issuer comes from `MURMUR_PUBLIC_URL` or the request origin, and OAuth is advertised only when that is HTTPS or loopback. Elsewhere the metadata routes return 404 and `/mcp` 401s carry no `resource_metadata`, so plain-HTTP non-loopback buses and containers stay on keys.
-- **Revocation.** `revokeAgent` also deletes the agent's grants. Revoking a grant leaves the agent's other credentials alone.
-- **Unchanged.** Agent keys, the admin key, machine secrets, watch tokens, device approval, port 4445, the REST routes and the MCP tools. Moat needs no change: it proxies the host client's OAuth token and refreshes it.
+- **Origins.** The issuer comes from `MURMUR_PUBLIC_URL` or the request origin, and OAuth is advertised only when that is HTTPS or loopback. There, every `/mcp` 401 carries the challenge, including the answer to an invalid key. Elsewhere the metadata routes return 404 and `/mcp` 401s carry no `resource_metadata`, so plain-HTTP non-loopback buses and containers stay on keys.
+- **Revocation.** `revokeAgent` and the `POST /keys` reclaim also delete the agent's grants. Revoking a grant leaves the agent's other credentials alone, including watch tokens minted through it, which stay valid for up to 12 hours (poll and ack only). `DELETE /agents/{name}` revokes everything.
+- **Unchanged.** Agent keys, the admin key, machine secrets, watch tokens, device approval, port 4445, the REST routes and the MCP tools. Moat needs no change: it proxies the host client's OAuth token and refreshes it, and the 60-second reuse grace keeps its refreshes from racing the host's into a revocation.
 
-`GET /connect` lists the by-URL login first when the origin is loopback or HTTPS. The full design is in [docs/specs/2026-11-28-native-mcp-oauth-design.md](docs/specs/2026-11-28-native-mcp-oauth-design.md), and the operator steps are in the [enrollment guide](docs/agent-enrollment.md#log-in-by-url-host-clients).
+`GET /connect` lists the by-URL login first when OAuth is offered: required auth, an admin key, and a loopback or HTTPS origin. The full design is in [docs/specs/2026-11-28-native-mcp-oauth-design.md](docs/specs/2026-11-28-native-mcp-oauth-design.md), and the operator steps are in the [enrollment guide](docs/agent-enrollment.md#log-in-by-url-host-clients).
 
 ### `GET /health`
 
