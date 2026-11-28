@@ -60,21 +60,8 @@ var (
 	oauthCodeVerifierPattern  = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 )
 
-// oauthOffered reports whether this request may use OAuth login, and the
-// issuer. Login needs an origin the MCP clients accept (oauthIssuer), chat
-// authentication required, and an admin key so that an operator can
-// approve. Authorize, consent and token all answer 404 otherwise.
-func oauthOffered(r *http.Request, authMode, adminKey string) (string, bool) {
-	issuer, ok := oauthIssuer(r)
-	return issuer, ok && authMode == "required" && adminKey != ""
-}
-
-// InstallOAuthLoginRoutes adds authorization, consent and token.
-func InstallOAuthLoginRoutes(mux *http.ServeMux, pool *pgxpool.Pool, authMode, adminKey string) {
-	installOAuthLoginRoutes(mux, pool, authMode, adminKey,
-		&claimLimiter{limit: oauthAuthorizeLimit, window: oauthAuthorizeWindow, now: time.Now})
-}
-
+// installOAuthLoginRoutes adds authorization, consent and token. They
+// answer 404 wherever oauthAdvertised is false.
 func installOAuthLoginRoutes(mux *http.ServeMux, pool *pgxpool.Pool, authMode, adminKey string, limiter *claimLimiter) {
 	mux.HandleFunc("GET "+oauthAuthorizePath, oauthAuthorize(pool, authMode, adminKey, limiter))
 	mux.HandleFunc("GET "+oauthConsentPath, oauthConsentPage(pool, authMode, adminKey))
@@ -174,7 +161,7 @@ func renderOAuthError(w http.ResponseWriter, status int, message string) {
 // operator, and sends the browser to the consent page.
 func oauthAuthorize(pool *pgxpool.Pool, authMode, adminKey string, limiter *claimLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		issuer, ok := oauthOffered(r, authMode, adminKey)
+		issuer, ok := oauthAdvertised(r, authMode, adminKey)
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -363,7 +350,7 @@ func suggestOAuthAgentName(ctx context.Context, db keyLookup, clientName string)
 // operator to approve or deny.
 func oauthConsentPage(pool *pgxpool.Pool, authMode, adminKey string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := oauthOffered(r, authMode, adminKey); !ok {
+		if _, ok := oauthAdvertised(r, authMode, adminKey); !ok {
 			http.NotFound(w, r)
 			return
 		}
@@ -442,7 +429,7 @@ func (e *oauthNameRefused) Error() string { return e.notice }
 func decideOAuthConsent(pool *pgxpool.Pool, authMode, adminKey string, approve bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if _, ok := oauthOffered(r, authMode, adminKey); !ok {
+		if _, ok := oauthAdvertised(r, authMode, adminKey); !ok {
 			http.NotFound(w, r)
 			return
 		}
@@ -614,7 +601,7 @@ func oauthToken(pool *pgxpool.Pool, authMode, adminKey string) http.HandlerFunc 
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Pragma", "no-cache")
-		issuer, ok := oauthOffered(r, authMode, adminKey)
+		issuer, ok := oauthAdvertised(r, authMode, adminKey)
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -670,7 +657,7 @@ func oauthToken(pool *pgxpool.Pool, authMode, adminKey string) http.HandlerFunc 
 				out = tokenError("invalid_grant", "the code or code_verifier is not valid")
 			default:
 				err = pgx.BeginFunc(r.Context(), pool, func(tx pgx.Tx) (err error) {
-					out, err = exchangeOAuthCode(r.Context(), tx, hashKey(code), clientID, redirectURI, verifier)
+					out, err = exchangeOAuthCode(r.Context(), tx, hashKey(code), clientID, redirectURI, verifier, form.Get("resource"))
 					return err
 				})
 			}
@@ -709,17 +696,18 @@ func oauthToken(pool *pgxpool.Pool, authMode, adminKey string) http.HandlerFunc 
 // exchangeOAuthCode redeems an authorization code once. A second use of a
 // code revokes its grant, with every token issued from it (RFC 6749
 // section 4.1.2). Any attempt uses the code up, so a client with a stolen
-// code but the wrong verifier spends it.
-func exchangeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash, clientID, redirectURI, verifier string) (oauthTokenResult, error) {
-	var reqClientID, reqRedirectURI, challenge string
+// code but the wrong verifier spends it. A resource, when sent, must be
+// the one the authorization request named.
+func exchangeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash, clientID, redirectURI, verifier, resource string) (oauthTokenResult, error) {
+	var reqClientID, reqRedirectURI, challenge, reqResource string
 	var grantID int64
 	var used, expired, revoked bool
 	// The row lock serializes redemptions of one code.
-	err := tx.QueryRow(ctx, `SELECT r.client_id, r.redirect_uri, r.code_challenge, r.grant_id,
+	err := tx.QueryRow(ctx, `SELECT r.client_id, r.redirect_uri, r.code_challenge, r.resource, r.grant_id,
 			r.code_used_at IS NOT NULL, r.code_expires_at <= now(), g.revoked_at IS NOT NULL
 		FROM oauth_requests r JOIN oauth_grants g ON g.id = r.grant_id
 		WHERE r.code_hash = $1 FOR UPDATE OF r, g`, codeHash).
-		Scan(&reqClientID, &reqRedirectURI, &challenge, &grantID, &used, &expired, &revoked)
+		Scan(&reqClientID, &reqRedirectURI, &challenge, &reqResource, &grantID, &used, &expired, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tokenError("invalid_grant", "the code is not valid"), nil
 	}
@@ -727,7 +715,7 @@ func exchangeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash, clientID, redir
 		return oauthTokenResult{}, err
 	}
 	if used {
-		if err := revokeOAuthGrantTx(ctx, tx, grantID); err != nil {
+		if _, err := revokeOAuthGrant(ctx, tx, grantID); err != nil {
 			return oauthTokenResult{}, err
 		}
 		return tokenError("invalid_grant", "the code was already used; its grant is revoked"), nil
@@ -742,6 +730,8 @@ func exchangeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash, clientID, redir
 		return tokenError("invalid_grant", "the code was issued to another client"), nil
 	case reqRedirectURI != redirectURI:
 		return tokenError("invalid_grant", "redirect_uri does not match the authorization request"), nil
+	case resource != "" && resource != reqResource:
+		return tokenError("invalid_target", "resource does not match the authorization request"), nil
 	case subtle.ConstantTimeCompare([]byte(pkceS256(verifier)), []byte(challenge)) != 1:
 		return tokenError("invalid_grant", "code_verifier does not match the code challenge"), nil
 	}
@@ -754,7 +744,9 @@ func exchangeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash, clientID, redir
 
 // rotateOAuthRefreshToken spends a refresh token for a new token pair.
 // Presenting a spent refresh token revokes the whole grant (OAuth 2.1
-// section 4.3.1), since either the client or a thief holds a copy.
+// section 4.3.1), since either the client or a thief holds a copy; that
+// check comes first, whoever presents it. Every failure gets the same
+// description, so the response reveals nothing about the token.
 func rotateOAuthRefreshToken(ctx context.Context, tx pgx.Tx, tokenHash, clientID string) (oauthTokenResult, error) {
 	var grantID int64
 	var kind, grantClient string
@@ -765,24 +757,21 @@ func rotateOAuthRefreshToken(ctx context.Context, tx pgx.Tx, tokenHash, clientID
 		FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id
 		WHERE t.token_hash = $1 FOR UPDATE OF t, g`, tokenHash).
 		Scan(&grantID, &kind, &used, &expired, &grantClient, &revoked)
+	invalid := tokenError("invalid_grant", "the refresh token is not valid")
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && kind != "refresh") {
-		return tokenError("invalid_grant", "the refresh token is not valid"), nil
+		return invalid, nil
 	}
 	if err != nil {
 		return oauthTokenResult{}, err
 	}
-	switch {
-	case revoked:
-		return tokenError("invalid_grant", "the grant was revoked"), nil
-	case grantClient != clientID:
-		return tokenError("invalid_grant", "the refresh token was issued to another client"), nil
-	case used:
-		if err := revokeOAuthGrantTx(ctx, tx, grantID); err != nil {
+	if used {
+		if _, err := revokeOAuthGrant(ctx, tx, grantID); err != nil {
 			return oauthTokenResult{}, err
 		}
-		return tokenError("invalid_grant", "the refresh token was already used; its grant is revoked"), nil
-	case expired:
-		return tokenError("invalid_grant", "the refresh token expired"), nil
+		return invalid, nil
+	}
+	if revoked || grantClient != clientID || expired {
+		return invalid, nil
 	}
 	if _, err := tx.Exec(ctx, `UPDATE oauth_tokens SET used_at = now() WHERE token_hash = $1`, tokenHash); err != nil {
 		return oauthTokenResult{}, err
@@ -792,16 +781,6 @@ func rotateOAuthRefreshToken(ctx context.Context, tx pgx.Tx, tokenHash, clientID
 		return oauthTokenResult{}, err
 	}
 	return oauthTokenResult{tokens: tokens}, nil
-}
-
-// revokeOAuthGrantTx revokes a grant and deletes its tokens, so neither its
-// access tokens nor its refresh tokens work again.
-func revokeOAuthGrantTx(ctx context.Context, tx pgx.Tx, grantID int64) error {
-	if _, err := tx.Exec(ctx, `UPDATE oauth_grants SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`, grantID); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `DELETE FROM oauth_tokens WHERE grant_id = $1`, grantID)
-	return err
 }
 
 // issueOAuthTokens stores a new access and refresh token for grantID.
@@ -865,7 +844,7 @@ func authenticateOAuthToken(w http.ResponseWriter, r *http.Request, pool keyLook
 	}
 	if expired || revoked {
 		challenge := `Bearer error="invalid_token", error_description="The access token expired or was revoked"`
-		if issuer, ok := oauthOffered(r, authMode, adminKey); ok {
+		if issuer, ok := oauthAdvertised(r, authMode, adminKey); ok {
 			challenge += `, resource_metadata="` + issuer + protectedResourcePath + `"`
 		}
 		w.Header().Set("WWW-Authenticate", challenge)

@@ -80,7 +80,7 @@ func TestKeyRevokedOAuthToken(t *testing.T) {
 	}
 	defer db.Close()
 	p := principal{agent: "alice", oauthTokenHash: "hash"}
-	db.ExpectQuery("SELECT EXISTS .*oauth_tokens.*revoked_at IS NULL").WithArgs("hash").
+	db.ExpectQuery("SELECT EXISTS .*oauth_tokens.*t.expires_at > now\\(\\).*revoked_at IS NULL").WithArgs("hash").
 		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 	if revoked, err := keyRevoked(context.Background(), db, p); err != nil || !revoked {
 		t.Fatalf("revoked grant = (%v, %v), want revoked", revoked, err)
@@ -124,8 +124,9 @@ func oauthLoginMux(pool *pgxpool.Pool, authMode, adminKey string, limiter *claim
 	mux.Handle("/mcp", MCP(pool, nil, authMode))
 	installMachineCredentialRoutes(mux, pool, adminKey, unlimited())
 	installOperatorSessionRoutes(mux, pool, adminKey, unlimited())
-	installOAuthRoutes(mux, pool, unlimited())
+	installOAuthRoutes(mux, pool, authMode, adminKey, unlimited())
 	installOAuthLoginRoutes(mux, pool, authMode, adminKey, limiter)
+	installOAuthRevocationRoutes(mux, pool, authMode, adminKey, unlimited())
 	return mux
 }
 
@@ -974,6 +975,97 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 		b.expectTokenError(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}, "invalid_grant")
 	})
 
+	t.Run("resource is bound to the authorization request", func(t *testing.T) {
+		b := b.with(t)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		b.exec(`UPDATE oauth_requests SET resource = 'https://other.example/mcp' WHERE code_hash = $1`, hashKey(code))
+		b.expectTokenError(b.codeForm(clientID, redirect, code), "invalid_target")
+		// Left out, the stored binding stands.
+		code = b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		form := b.codeForm(clientID, redirect, code)
+		form.Del("resource")
+		b.expectTokens(form)
+	})
+
+	t.Run("concurrent refreshes with one token", func(t *testing.T) {
+		b := b.with(t)
+		tokens := b.login(clientID, redirect, agent(), false)
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}.Encode()
+		type result struct {
+			status int
+			body   string
+		}
+		results := make(chan result, 2)
+		start := make(chan struct{})
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, b.server.URL+"/oauth/token", strings.NewReader(form))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					results <- result{0, err.Error()}
+					return
+				}
+				defer resp.Body.Close()
+				raw, _ := io.ReadAll(resp.Body)
+				results <- result{resp.StatusCode, string(raw)}
+			}()
+		}
+		close(start)
+		var ok, failed int
+		var issued string
+		for i := 0; i < 2; i++ {
+			r := <-results
+			switch {
+			case r.status == http.StatusOK:
+				ok++
+				var out map[string]any
+				_ = json.Unmarshal([]byte(r.body), &out)
+				issued, _ = out["access_token"].(string)
+			case r.status == http.StatusBadRequest && strings.Contains(r.body, `"invalid_grant"`):
+				failed++
+			default:
+				t.Fatalf("refresh returned %d: %s", r.status, r.body)
+			}
+		}
+		if ok != 1 || failed != 1 {
+			t.Fatalf("%d succeeded and %d failed, want one each", ok, failed)
+		}
+		// The loser presented a spent token, so the grant is revoked.
+		b.expectMCP(issued, http.StatusUnauthorized)
+		var revoked bool
+		if err := b.pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM oauth_grants g JOIN oauth_requests r ON r.grant_id = g.id
+			WHERE g.id = (SELECT max(id) FROM oauth_grants)`).Scan(&revoked); err != nil || !revoked {
+			t.Fatalf("grant revoked = %v, %v", revoked, err)
+		}
+	})
+
+	t.Run("refresh failures look alike", func(t *testing.T) {
+		b := b.with(t)
+		tokens := b.login(clientID, redirect, agent(), false)
+		descriptions := map[string]bool{}
+		check := func(token, client string) {
+			t.Helper()
+			status, out := b.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {client}})
+			if status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+				t.Fatalf("refresh = %d %v", status, out)
+			}
+			descriptions[out["error_description"].(string)] = true
+		}
+		check(tokens.refresh, otherClient)
+		check("mmr2_"+strings.Repeat("0", 64), clientID)
+		check(tokens.access, clientID)
+		next := b.expectTokens(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}})
+		// Reuse is detected even from another client, and revokes the grant.
+		check(tokens.refresh, otherClient)
+		b.expectMCP(next.access, http.StatusUnauthorized)
+		check(next.refresh, clientID)
+		if len(descriptions) != 1 {
+			t.Fatalf("refresh failures differ: %v", descriptions)
+		}
+	})
+
 	t.Run("hashes only at rest", func(t *testing.T) {
 		b := b.with(t)
 		tokens := b.login(clientID, redirect, agent(), false)
@@ -1007,6 +1099,10 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 		{method: http.MethodDelete, path: "/agents/scoped"},
 		{method: http.MethodGet, path: "/health"},
 		{method: http.MethodGet, path: "/mcp/"},
+		{method: http.MethodPost, path: "/mcp/"},
+		{method: http.MethodPost, path: "//mcp"},
+		{method: http.MethodPost, path: "/mcp%2F"},
+		{method: http.MethodPost, path: "/MCP"},
 	} {
 		c.key = tokens.access
 		b.expect(c, http.StatusUnauthorized)
@@ -1050,6 +1146,39 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	gone := b.login(clientID, redirect, "scoped-3", false)
 	b.exec(`DELETE FROM agents WHERE name = 'scoped-3'`)
 	b.expectMCP(gone.access, http.StatusUnauthorized)
+
+	// Any method on the exact /mcp path is authenticated.
+	if resp, _ := b.do(oauthCall{method: http.MethodHead, path: "/mcp", key: b.login(clientID, redirect, "scoped-head", false).access}); resp.StatusCode == http.StatusUnauthorized {
+		t.Fatal("HEAD /mcp with a valid access token returned 401")
+	}
+
+	// A stale bearer on the OAuth routes, which ignore the header, is still
+	// served.
+	stale := tokens.access
+	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
+		b.expect(oauthCall{method: http.MethodGet, path: path, key: stale}, http.StatusOK)
+	}
+	renewed := b.login(clientID, redirect, "scoped-4", false)
+	resp, body := b.do(oauthCall{method: http.MethodPost, path: "/oauth/token", key: stale, contentType: "application/x-www-form-urlencoded",
+		body: url.Values{"grant_type": {"refresh_token"}, "refresh_token": {renewed.refresh}, "client_id": {clientID}}.Encode()})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("token with a stale bearer returned %d: %s", resp.StatusCode, body)
+	}
+	b.expect(oauthCall{method: http.MethodPost, path: "/oauth/register", key: stale,
+		body: `{"client_name":"Stale","redirect_uris":["` + redirect + `"]}`}, http.StatusCreated)
+	b.expect(oauthCall{method: http.MethodPost, path: "/oauth/token", key: renewed.refresh, contentType: "application/x-www-form-urlencoded",
+		body: "grant_type=password&client_id=" + clientID}, http.StatusBadRequest)
+
+	// keyRevoked ends an expired token, so a long-lived request stops then.
+	live := b.login(clientID, redirect, "scoped-5", false)
+	p := principal{agent: "scoped-5", oauthTokenHash: hashKey(live.access)}
+	if revoked, err := keyRevoked(ctx, b.pool, p); err != nil || revoked {
+		t.Fatalf("live token keyRevoked = %v, %v", revoked, err)
+	}
+	b.exec(`UPDATE oauth_tokens SET expires_at = now() - interval '1 second' WHERE token_hash = $1`, hashKey(live.access))
+	if revoked, err := keyRevoked(ctx, b.pool, p); err != nil || !revoked {
+		t.Fatalf("expired token keyRevoked = %v, %v", revoked, err)
+	}
 
 	// The admin key and agent keys keep working on /mcp and REST.
 	key := b.enrollKey("keyed")
