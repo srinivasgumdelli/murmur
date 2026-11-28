@@ -21,7 +21,7 @@ func ConnectInfo(authMode string, enrollmentPort func() int) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		base := requestBase(r)
+		base := requestBaseURL(r)
 		port := 0
 		if enrollmentPort != nil {
 			port = enrollmentPort()
@@ -33,9 +33,9 @@ func ConnectInfo(authMode string, enrollmentPort func() int) http.HandlerFunc {
 	}
 }
 
-// requestBase returns the bus URL the client used, or the default address
-// when the Host header is not a plain host[:port].
-func requestBase(r *http.Request) string {
+// requestBaseURL returns the bus URL the request reached. It falls back to
+// the default address when the Host header is not a plain host[:port].
+func requestBaseURL(r *http.Request) string {
 	if !hostPattern.MatchString(r.Host) {
 		return "http://localhost:4444"
 	}

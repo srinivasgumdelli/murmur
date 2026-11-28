@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"runtime/debug"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -34,8 +33,12 @@ type memoryExpireOutput struct {
 	ID int `json:"id"`
 }
 
+// MemoryMCP serves an MCP server with only the memory tools.
 func MemoryMCP(svc *memory.Service, authMode string) http.Handler {
-	server := mcp.NewServer(&mcp.Implementation{Name: "murmur", Version: murmurBuildVersion()}, nil)
+	return MCP(nil, svc, authMode)
+}
+
+func addMemoryTools(server *mcp.Server, svc *memory.Service) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_search", Description: "Search Murmur memories. Results show current entries by default. Reported entries are unverified claims.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
@@ -67,38 +70,6 @@ func MemoryMCP(svc *memory.Service, authMode string) http.Handler {
 		err := svc.Expire(ctx, memoryActorFromContext(ctx), input.ID)
 		return nil, memoryExpireOutput{ID: input.ID}, memoryToolError(err)
 	})
-
-	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if authMode != "required" {
-			memoryError(w, memory.ErrAuthRequired)
-			return
-		}
-		if p := memoryActorFromContext(r.Context()); p.Name() == "" {
-			memoryError(w, memory.ErrUnauthorized)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		transport.ServeHTTP(w, r)
-	})
-}
-
-func murmurBuildVersion() string {
-	const development = "0.0.0-dev"
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return development
-	}
-	if info.Main.Version != "" && info.Main.Version != "(devel)" {
-		return info.Main.Version
-	}
-	for _, setting := range info.Settings {
-		if setting.Key == "vcs.revision" && setting.Value != "" {
-			return development + "+" + setting.Value
-		}
-	}
-	return development
 }
 
 func memoryToolError(err error) error {

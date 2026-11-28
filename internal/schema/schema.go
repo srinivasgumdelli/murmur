@@ -151,6 +151,15 @@ BEGIN
 END;
 $$;
 CREATE INDEX IF NOT EXISTS idx_messages_to ON messages ("to");
+-- Watch tokens let a background watcher poll and ack one agent's inbox.
+CREATE TABLE IF NOT EXISTS watch_tokens (
+    token_hash TEXT PRIMARY KEY,
+    agent TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_watch_tokens_agent ON watch_tokens (agent);
 `
 
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {

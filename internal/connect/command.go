@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,10 +25,11 @@ import (
 
 const usage = `Usage:
   murmur                                   Serve the Murmur bus
-  murmur enroll --agent NAME [--url URL]     Create or reuse a host-side credential
+  murmur enroll --agent NAME [--url URL] [--description TEXT]  Create or reuse a host-side credential
   murmur connect --agent NAME --workspace ID [--claude-hooks] -- COMMAND [ARGS...]
   murmur mcp-headers --agent NAME           Supply the saved header to an MCP client
   murmur watch --agent NAME [--codex-thread ID]
+  murmur watch --token-file PATH [--codex-thread ID]   Poll with a get_watch_token file, no saved credential
 `
 
 var scopeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@:/-]{0,127}$`)
@@ -42,6 +44,10 @@ type options struct {
 	dir                string
 	thread             string
 	hooks              bool
+	tokenFile          string
+	pollURL            string
+	description        string
+	prefix             string
 }
 
 func Run(ctx context.Context, args []string) error {
@@ -66,11 +72,16 @@ func Run(ctx context.Context, args []string) error {
 	flags.StringVar(&o.dir, "profile-dir", os.Getenv("MURMUR_PROFILE_DIR"), "private credential directory")
 	if command == "connect" || command == "enroll" {
 		flags.StringVar(&o.enrollmentURL, "enrollment-url", "", "private Docker enrollment URL")
+		flags.StringVar(&o.description, "description", "", "machine description shown when approving a new machine (default user@hostname)")
+		flags.StringVar(&o.prefix, "prefix", "", "agent name prefix to request for a new machine (default user-host-)")
 	}
 	if command == "connect" {
 		flags.StringVar(&o.workspace, "workspace", os.Getenv("MURMUR_WORKSPACE"), "memory workspace ID")
 		flags.StringVar(&o.task, "task", os.Getenv("MURMUR_TASK"), "optional memory task ID")
 		flags.BoolVar(&o.hooks, "claude-hooks", false, "attach bundled Claude Code hooks for this invocation")
+	}
+	if command == "watch" {
+		flags.StringVar(&o.tokenFile, "token-file", "", "get_watch_token JSON file to poll with instead of a saved credential")
 	}
 	if command == "watch" || command == "connect" {
 		flags.StringVar(&o.thread, "codex-thread", "", "exact Codex thread ID for new message notifications")
@@ -80,6 +91,18 @@ func Run(ctx context.Context, args []string) error {
 			return nil
 		}
 		return err
+	}
+	var token watchToken
+	if o.tokenFile != "" {
+		var err error
+		if token, err = readWatchToken(o.tokenFile); err != nil {
+			return err
+		}
+		if o.agent == "" {
+			o.agent = token.Agent
+		} else if o.agent != token.Agent {
+			return fmt.Errorf("--agent %q does not match the watch token's agent %q", o.agent, token.Agent)
+		}
 	}
 	if !model.ValidAgentName(o.agent) {
 		return errors.New("provide --agent with a name using letters, digits, dots, underscores, or hyphens")
@@ -103,6 +126,26 @@ func Run(ctx context.Context, args []string) error {
 		}
 	}
 
+	if o.tokenFile != "" {
+		poll, err := resolvePollURL(strings.TrimRight(o.url, "/"), token.PollURL)
+		if err != nil {
+			return err
+		}
+		origin, _ := url.Parse(poll) // resolvePollURL returned a valid URL
+		origin.Path, origin.RawPath = "", ""
+		c, err := newClient(origin.String())
+		if err != nil {
+			return err
+		}
+		o.pollURL = poll
+		return watch(ctx, c, o, token.Token, os.Stdout)
+	}
+	if o.description == "" {
+		o.description = defaultDescription()
+	}
+	if o.prefix == "" {
+		o.prefix = defaultPrefix()
+	}
 	if o.url == "" {
 		return errors.New("provide --url or MURMUR_URL in a sandbox (for example, http://murmur:4444 on the Compose network)")
 	}

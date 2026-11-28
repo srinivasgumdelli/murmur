@@ -2,7 +2,7 @@
 
 Enable `MURMUR_AUTH=required` on the Murmur server and use an agent key provisioned by the server administrator. Set `MURMUR_URL`, `MURMUR_KEY`, and `MURMUR_WORKSPACE` in the environment that launches Claude Code. Give every agent working on the same project the same workspace ID. Set `MURMUR_TASK` to include task memory. IDs start with an ASCII letter or digit and may also contain `.`, `_`, `@`, `:`, `/`, and `-`, up to 128 characters. Keep the key out of settings files and commits.
 
-1. Copy the complete `skills/murmur-connect` directory to `.claude/skills/murmur-connect` in the project. Install `bash`, `curl`, and `jq`.
+1. Copy the complete `skills/murmur-connect` directory to `.claude/skills/murmur-connect` in the project. Install `bash`, `curl`, and `jq`. The directory also holds `murmur-watch.sh`, the background message watcher that the skill starts with a watch token. It needs the same three tools.
 2. Merge the hook entries and `"autoMemoryEnabled": false` from [hooks.json](hooks.json) into the project's `.claude/settings.json`. Keep existing settings and hooks. If you install the scripts elsewhere, adjust the command paths.
 3. Start Claude Code from that project. Open `/hooks` to confirm the project hooks are loaded.
 

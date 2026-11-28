@@ -183,7 +183,7 @@ func deviceCode(pool *pgxpool.Pool, adminKey string, limiter *claimLimiter) http
 		}{
 			DeviceCode:      deviceCode,
 			UserCode:        userCode,
-			VerificationURI: requestBase(r) + "/approve",
+			VerificationURI: requestBaseURL(r) + "/approve",
 			ExpiresIn:       int(deviceCodeTTL.Seconds()),
 			Interval:        int(devicePollInterval.Seconds()),
 		})

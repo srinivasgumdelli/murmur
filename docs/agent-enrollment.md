@@ -145,6 +145,32 @@ The normal container receives only the agent credential from its volume. The lau
 
 For a standalone watcher, run `murmur watch` inside the same agent container with the same URL, agent name, and profile directory. Use `--codex-thread` only when you know the exact existing thread that should receive messages. The profile can stay mounted read-only.
 
+## Machine credentials and device approval
+
+A machine credential lets a machine claim new agent names under a prefix, such as `sri-mac-*`. It cannot reclaim existing names, issue keys for other names, delete agents or read admin views. With one saved, `murmur connect` enrolls a new agent name on first use, with no admin key on the machine.
+
+- **Operator installs.** `install.sh` and `docker-setup.sh up` run with the admin key and write the credential to the CLI config directory.
+- **New machine.** When `murmur connect` finds no machine credential, it prints `Approve this machine at <url>: code ABCD-1234` and waits. An operator approves the code on the approval page, which requires a dashboard operator session. The CLI saves the credential and launches the client. The flow runs only in `murmur connect`, because an MCP `headersHelper` must answer within about 10 seconds.
+- **Revoke.** `DELETE /machine-credentials/{id}` stops new claims from that machine. Add `?agents=true` to revoke its agents too. The dashboard lists machines with a revoke button.
+
+Moat sandboxes and containers that mount only an agent profile do not get the machine credential. The 4445 enrollment path and `murmur enroll` with the admin key are unchanged.
+
+## MCP messaging tools and watch tokens
+
+`/mcp` serves `register`, `send_message`, `check_inbox`, `ack_message` and `get_watch_token`, next to the memory tools. The agent name comes from the credential. An MCP client that already authenticates with the agent key needs no other login.
+
+Receiving uses a watch token, so the watcher holds no agent key. The `murmur-connect` skill calls `get_watch_token`, writes the JSON result (`{token, agent, poll_url, expires_at}`) to a private scratch file, and starts `murmur-watch.sh` as a background Bash task. The token can poll and ack only for its own agent and expires after 12 hours. An expired token gets HTTP 401 with `{"error":"watch_token_expired"}`, and the script prints `TOKEN_EXPIRED` so the agent can fetch a new one. Deleting an agent revokes its tokens.
+
+For a Codex watcher, use the same token file with the CLI:
+
+```bash
+murmur watch --token-file ./watch-token.json --codex-thread THREAD_ID
+```
+
+It needs no profile directory or saved key. `--agent` defaults to the token's agent, and a mismatch is an error. On expiry it prints `TOKEN_EXPIRED` to stderr and exits with status 3.
+
+`murmur connect -- codex` does not start this watcher itself. Codex 0.172.0 does not expose the session ID to the launching process (no launch flag sets or prints it, and the launcher's environment does not carry it), so you pass `--codex-thread` yourself.
+
 ## Enable memory on an existing bus
 
 1. Enroll active agents while keeping the current chat auth mode. `GET /identity` verifies the key even when chat auth is off.
