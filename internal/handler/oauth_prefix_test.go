@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,7 +64,7 @@ func TestGrantPrefixMigration(t *testing.T) {
 	}
 }
 
-func TestGrantRevocationRevokesSessionAgents(t *testing.T) {
+func TestGrantRevocationKeepsSessionAgents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := messagingTestPool(t, ctx)
@@ -76,16 +77,21 @@ func TestGrantRevocationRevokesSessionAgents(t *testing.T) {
 		}
 		return n
 	}
+	clientOf := func(grant int64) string {
+		t.Helper()
+		var client string
+		if err := pool.QueryRow(ctx, `SELECT client_id FROM oauth_grants WHERE id = $1`, grant).Scan(&client); err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
 
 	b.enroll("rv")
 	grantID, token := b.grant("rv-", "rv")
 	alpha := b.rootsSession(token, "file:///w/alpha")
 	beta := b.rootsSession(token, "file:///w/beta")
-	b.watchAgent(alpha)
+	b.call(alpha, "register", map[string]any{"role": "reviewer", "description": "alpha work"}, false)
 	b.watchAgent(beta)
-	if n := count(`SELECT count(*) FROM watch_tokens WHERE agent IN ('rv-alpha', 'rv-beta')`); n != 2 {
-		t.Fatalf("%d watch tokens", n)
-	}
 	status, body := b.rest(http.MethodGet, "/oauth/grants", messagingTestAdmin, "")
 	var grants []oauthGrantView
 	if err := json.Unmarshal(body, &grants); status != http.StatusOK || err != nil || len(grants) != 1 ||
@@ -93,46 +99,78 @@ func TestGrantRevocationRevokesSessionAgents(t *testing.T) {
 		t.Fatalf("grants: %d %s", status, body)
 	}
 
-	if status, body := b.rest(http.MethodDelete, "/oauth/grants/"+strconv.FormatInt(grantID, 10), messagingTestAdmin, ""); status != http.StatusNoContent {
-		t.Fatalf("revoke: %d %s", status, body)
+	// A client logout (RFC 7009) revokes the grant's tokens, nothing else.
+	form := url.Values{"token": {token}, "client_id": {clientOf(grantID)}}.Encode()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, b.server.URL+"/oauth/revoke", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n := count(`SELECT count(*) FROM watch_tokens WHERE agent IN ('rv-alpha', 'rv-beta')`); n != 0 {
-		t.Fatalf("%d watch tokens survive the grant", n)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke: %d", resp.StatusCode)
 	}
-	if n := count(`SELECT count(*) FROM reserved_agent_names WHERE name IN ('rv-alpha', 'rv-beta')`); n != 2 {
-		t.Fatalf("%d names reserved", n)
+	if n := count(`SELECT count(*) FROM oauth_grants WHERE id = $1 AND revoked_at IS NOT NULL`, grantID); n != 1 {
+		t.Fatal("grant not revoked")
 	}
-	// The legacy agent keeps its key and its name.
-	if n := count(`SELECT count(*) FROM api_keys WHERE agent = 'rv'`); n != 1 {
-		t.Fatalf("legacy agent has %d keys", n)
-	}
-	if n := count(`SELECT count(*) FROM reserved_agent_names WHERE name = 'rv'`); n != 0 {
-		t.Fatal("legacy agent reserved")
+	if n := count(`SELECT count(*) FROM oauth_tokens WHERE grant_id = $1`, grantID); n != 0 {
+		t.Fatalf("%d tokens survive", n)
 	}
 	if _, err := alpha.CallTool(ctx, &mcp.CallToolParams{Name: "check_inbox"}); err == nil {
 		t.Fatal("a session of a revoked grant still works")
 	}
-	// A new login with the same prefix cannot take the old agents.
-	_, again := b.grant("rv-", "")
-	if text := b.call(b.rootsSession(again, "file:///w/alpha"), "check_inbox", nil, true); !strings.Contains(text, "belongs to another agent") {
-		t.Fatalf("new grant took a revoked agent: %q", text)
+	if n := count(`SELECT count(*) FROM agents WHERE name IN ('rv-alpha', 'rv-beta') AND oauth_grant = $1`, grantID); n != 2 {
+		t.Fatalf("%d agents kept", n)
+	}
+	if n := count(`SELECT count(*) FROM reserved_agent_names WHERE name IN ('rv-alpha', 'rv-beta', 'rv')`); n != 0 {
+		t.Fatalf("%d names reserved", n)
+	}
+	if n := count(`SELECT count(*) FROM api_keys WHERE agent = 'rv'`); n != 1 {
+		t.Fatalf("legacy agent has %d keys", n)
 	}
 
-	// Deleting a legacy agent revokes its grant, and so the grant's agents.
-	b.enroll("lg")
-	legacyGrant, legacyToken := b.grant("lg-", "lg")
-	b.watchAgent(b.rootsSession(legacyToken, "file:///w/one"))
-	if status, body := b.rest(http.MethodDelete, "/agents/lg", messagingTestAdmin, ""); status != http.StatusOK {
-		t.Fatalf("delete lg: %d %s", status, body)
+	// Logging in again with the same prefix gets the same agents back.
+	reloginID, relogin := b.grant("rv-", "")
+	back := b.rootsSession(relogin, "file:///w/alpha")
+	if got := b.watchAgent(back); got != "rv-alpha" {
+		t.Fatalf("re-login acts as %s", got)
 	}
-	if n := count(`SELECT count(*) FROM watch_tokens WHERE agent = 'lg-one'`); n != 0 {
-		t.Fatal("lg-one kept its watch token")
+	if g := b.agentGrant("rv-alpha"); g == nil || *g != reloginID {
+		t.Fatalf("rv-alpha oauth_grant = %v, want %d", g, reloginID)
 	}
-	if n := count(`SELECT count(*) FROM reserved_agent_names WHERE name = 'lg-one'`); n != 1 {
-		t.Fatal("lg-one not revoked")
+	var description *string
+	if err := pool.QueryRow(ctx, `SELECT description FROM agents WHERE name = 'rv-alpha'`).Scan(&description); err != nil ||
+		description == nil || *description != "alpha work" {
+		t.Fatalf("re-login lost the profile: %v %v", description, err)
 	}
-	// The legacy agent's grant row goes with it, and its agents forget it.
-	if n := count(`SELECT count(*) FROM oauth_grants WHERE id = $1`, legacyGrant); n != 0 {
-		t.Fatal("grant of a deleted agent remains")
+	// Another live grant with the same prefix can't take it.
+	_, rival := b.grant("rv-", "")
+	if text := b.call(b.rootsSession(rival, "file:///w/alpha"), "check_inbox", nil, true); !strings.Contains(text, "belongs to another agent") {
+		t.Fatalf("a live grant's agent was taken: %q", text)
+	}
+	// Keys and machines stay out of reach, revoked grant or not.
+	b.enroll("rv-keyed")
+	if text := b.call(back, "register", map[string]any{"role": "coding-agent", "name": "keyed"}, true); !strings.Contains(text, "belongs to another agent") {
+		t.Fatalf("key agent taken: %q", text)
+	}
+
+	// The admin route also revokes tokens only.
+	if status, body := b.rest(http.MethodDelete, "/oauth/grants/"+strconv.FormatInt(reloginID, 10), messagingTestAdmin, ""); status != http.StatusNoContent {
+		t.Fatalf("admin revoke: %d %s", status, body)
+	}
+	if n := count(`SELECT count(*) FROM reserved_agent_names WHERE name = 'rv-alpha'`); n != 0 {
+		t.Fatal("admin revoke reserved rv-alpha")
+	}
+	// DELETE /agents/{name} still removes one for good.
+	if status, body := b.rest(http.MethodDelete, "/agents/rv-beta", messagingTestAdmin, ""); status != http.StatusOK {
+		t.Fatalf("delete rv-beta: %d %s", status, body)
+	}
+	_, third := b.grant("rv-", "")
+	if text := b.call(b.rootsSession(third, "file:///w/beta"), "check_inbox", nil, true); !strings.Contains(text, "reserved") {
+		t.Fatalf("deleted agent reclaimed: %q", text)
+	}
+	if got := b.watchAgent(b.rootsSession(third, "file:///w/alpha")); got != "rv-alpha" {
+		t.Fatalf("third login acts as %s", got)
 	}
 }

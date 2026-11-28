@@ -294,9 +294,10 @@ func (s *sessionIdentities) check(ctx context.Context, p principal, name string)
 }
 
 // claimSessionAgent checks that p's grant may act as name, creating the
-// agent through the claim path on first use. A name the grant did not
-// create, a reserved name and a letter-case look-alike are refused; the
-// only name outside the prefix is the grant's legacy agent.
+// agent through the claim path on first use. An agent whose grant was
+// revoked is taken over. An agent of a live grant, a key or a machine, a
+// reserved name and a letter-case look-alike are refused; the only name
+// outside the prefix is the grant's legacy agent.
 func claimSessionAgent(ctx context.Context, pool *pgxpool.Pool, p principal, name string) (bool, error) {
 	var lead bool
 	if p.oauthLegacy != "" && name == p.oauthLegacy {
@@ -329,13 +330,22 @@ func claimSessionAgent(ctx context.Context, pool *pgxpool.Pool, p principal, nam
 			return err
 		}
 		var grant *int64
-		err = tx.QueryRow(ctx, `SELECT oauth_grant, COALESCE(memory_lead AND role = 'lead', false) FROM agents WHERE name = $1 FOR UPDATE`, name).
-			Scan(&grant, &lead)
+		var orphaned bool
+		err = tx.QueryRow(ctx, `SELECT a.oauth_grant, COALESCE(a.memory_lead AND a.role = 'lead', false), COALESCE(g.revoked_at IS NOT NULL, false)
+			FROM agents a LEFT JOIN oauth_grants g ON g.id = a.oauth_grant WHERE a.name = $1 FOR UPDATE OF a`, name).
+			Scan(&grant, &lead, &orphaned)
 		if err == nil {
-			if grant == nil || *grant != p.oauthGrant {
-				return &sessionNameRefused{name, "belongs to another agent"}
+			switch {
+			case grant != nil && *grant == p.oauthGrant:
+				return nil
+			case grant != nil && orphaned:
+				// Its grant was revoked, as a logout does. A login whose
+				// prefix covers the name takes the agent over.
+				_, err := tx.Exec(ctx, `UPDATE agents SET oauth_grant = $2 WHERE name = $1`, name, p.oauthGrant)
+				return err
 			}
-			return nil
+			// A live grant's agent, or one from a key or machine.
+			return &sessionNameRefused{name, "belongs to another agent"}
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err

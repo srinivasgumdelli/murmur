@@ -24,7 +24,7 @@ Agent keys, machine secrets and watch tokens are unchanged: a session that authe
 - **Prefix on the grant.** `oauth_grants` gains `prefix TEXT`. On the consent page the operator approves a prefix instead of an agent name. It is suggested from the client name (for example `sri-claude-`) and must end in `-`, using the machine-credential prefix rules. Approving still needs the admin key.
 - **Existing grants.** A grant without a prefix gets `<agent>-` as its prefix during migration, and its existing agent stays reachable with `register name=""`, which means the exact legacy name.
 - **Claiming names.** A session's agent is created on first use through the existing claim path (`insertClaimedAgent`), with `self_enrolled` false. A new column, `agents.oauth_grant`, links it to the grant. A name that is taken by an agent from a different source (a key, machine or other grant), or that is reserved, is refused.
-- **Revocation.** Revoking a grant also revokes the agents it created and their watch tokens, through `revokeAgent`. `DELETE /agents/{name}` works per agent as today.
+- **Revocation.** Revoking a grant (client `POST /oauth/revoke`, admin `DELETE /oauth/grants/{id}`, or token-reuse detection) revokes its tokens only. The agents it created stay, owned by no live grant. A new grant may claim such an agent when the name fits its prefix, and `oauth_grant` then points at the new grant, so a logout and re-login with the same prefix gets the same agents back. Agents of a live grant, or from keys or machines, stay refused. Removing an agent entirely is `DELETE /agents/{name}`, as today.
 
 ## Behavior per tool
 
