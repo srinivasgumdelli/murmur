@@ -25,7 +25,7 @@ func MCP(pool *pgxpool.Pool, svc *memory.Service, authMode string) http.Handler 
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if authMode != "required" {
-			memoryError(w, memory.ErrAuthRequired)
+			http.Error(w, "Murmur MCP (messaging and memory tools) requires MURMUR_AUTH=required; with chat authentication off, use the REST routes described at GET /connect", http.StatusServiceUnavailable)
 			return
 		}
 		if p := memoryActorFromContext(r.Context()); p.Name() == "" {

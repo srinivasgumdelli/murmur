@@ -28,11 +28,21 @@ type watchStub struct {
 	hold     bool          // block non-seed polls until the client goes away
 	held     chan struct{} // receives once per held poll
 	release  chan struct{} // closed to free held polls
+	latest   int           // last_id for after=latest; 5 when zero
+	fail     int           // when set, every poll gets this status
+	polls    int           // requests served
+	url      string        // the stub server's URL, set by setupWatch
 }
 
 func (s *watchStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.polls++
+	if s.fail != 0 {
+		w.WriteHeader(s.fail)
+		fmt.Fprint(w, `{"error":"refused"}`)
+		return
+	}
 	if r.Header.Get("X-Murmur-Key") != s.token || r.URL.Path != "/messages/poll" || r.URL.Query().Get("agent") != "me" {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
@@ -45,7 +55,11 @@ func (s *watchStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	after := r.URL.Query().Get("after")
 	s.afters = append(s.afters, after)
 	if after == "latest" {
-		fmt.Fprint(w, `{"messages":[],"last_id":5}`)
+		latest := s.latest
+		if latest == 0 {
+			latest = 5
+		}
+		fmt.Fprintf(w, `{"messages":[],"last_id":%d}`, latest)
 		return
 	}
 	if s.hold {
@@ -58,7 +72,12 @@ func (s *watchStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Lock()
 	}
-	fmt.Fprintf(w, `{"messages":%s,"last_id":%d}`, s.messages, s.lastID)
+	// Like the bus, return nothing at or past the newest message.
+	messages := s.messages
+	if n, err := strconv.Atoi(after); err == nil && n >= s.lastID {
+		messages = "[]"
+	}
+	fmt.Fprintf(w, `{"messages":%s,"last_id":%d}`, messages, s.lastID)
 }
 
 func newToken(t *testing.T) string {
@@ -70,7 +89,14 @@ func newToken(t *testing.T) string {
 	return "wt-" + hex.EncodeToString(b)
 }
 
-func setupWatch(t *testing.T, stub *watchStub) (stateDir string, run func() (string, int)) {
+// setupWatch serves stub and writes a token file pointing at it. run starts
+// the watcher with extra environment entries and waits for it to exit.
+func setupWatch(t *testing.T, stub *watchStub) (stateDir string, run func(env ...string) (string, int)) {
+	return setupWatchAt(t, stub, "")
+}
+
+// setupWatchAt is setupWatch with the poll_url origin replaced by origin.
+func setupWatchAt(t *testing.T, stub *watchStub, origin string) (stateDir string, run func(env ...string) (string, int)) {
 	t.Helper()
 	for _, name := range []string{"bash", "curl", "jq"} {
 		if _, err := exec.LookPath(name); err != nil {
@@ -83,14 +109,18 @@ func setupWatch(t *testing.T, stub *watchStub) (stateDir string, run func() (str
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
 	stateDir = t.TempDir()
+	if origin == "" {
+		origin = srv.URL
+	}
 	tok, _ := json.Marshal(map[string]string{
-		"token": stub.token, "agent": "me", "poll_url": srv.URL + "/messages/poll", "expires_at": "2099-01-01T00:00:00Z",
+		"token": stub.token, "agent": "me", "poll_url": origin + "/messages/poll", "expires_at": "2099-01-01T00:00:00Z",
 	})
 	if err := os.WriteFile(filepath.Join(stateDir, "murmur-watch-token"), tok, 0600); err != nil {
 		t.Fatal(err)
 	}
-	run = func() (string, int) {
-		cmd := exec.Command("./murmur-watch.sh", stateDir)
+	run = func(env ...string) (string, int) {
+		cmd := exec.Command(watchScript(), stateDir)
+		cmd.Env = append(append(os.Environ(), "MURMUR_URL=", "MURMUR_WATCH_RETRY_SECONDS=0"), env...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		done := make(chan error, 1)
@@ -113,6 +143,7 @@ func setupWatch(t *testing.T, stub *watchStub) (stateDir string, run func() (str
 			return "", -1
 		}
 	}
+	stub.url = srv.URL
 	return stateDir, run
 }
 
@@ -231,6 +262,7 @@ func TestWatchTokenNotInProcessArguments(t *testing.T) {
 	stub := &watchStub{messages: `[]`, hold: true, held: make(chan struct{}, 100), release: make(chan struct{})}
 	state, _ := setupWatch(t, stub)
 	cmd := exec.Command(watchScript(), state)
+	cmd.Env = append(os.Environ(), "MURMUR_URL=")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -278,4 +310,107 @@ func watchScript() string {
 		return p
 	}
 	return "./murmur-watch.sh"
+}
+
+func TestWatchSavesSeedCursor(t *testing.T) {
+	stub := &watchStub{lastID: 5, messages: `[]`, hold: true, held: make(chan struct{}, 100), release: make(chan struct{})}
+	state, run := setupWatch(t, stub)
+	t.Cleanup(func() { close(stub.release) })
+
+	// Seed, then stop the watcher during its first long poll, before any
+	// message has arrived.
+	cmd := exec.Command(watchScript(), state)
+	cmd.Env = append(os.Environ(), "MURMUR_URL=")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stub.held:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatal("watcher never reached a long poll")
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	cursor, _ := os.ReadFile(filepath.Join(state, "murmur-last-id"))
+	if strings.TrimSpace(string(cursor)) != "5" {
+		t.Fatalf("seed cursor not saved before any traffic: %q", cursor)
+	}
+
+	// A message arrives while no watcher runs. The restarted watcher must
+	// resume from the saved seed and deliver it, not reseed past it.
+	stub.mu.Lock()
+	stub.hold = false
+	stub.lastID, stub.latest = 6, 6
+	stub.messages = `[{"id":6,"sender":"other","message":"while stopped"}]`
+	stub.mu.Unlock()
+	out, code := run()
+	if code != 0 || !strings.Contains(out, `"while stopped"`) {
+		t.Fatalf("exit %d, output %q", code, out)
+	}
+}
+
+func TestWatchAuthFailed(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		for _, withCursor := range []bool{false, true} {
+			stub := &watchStub{fail: status}
+			state, run := setupWatch(t, stub)
+			if withCursor {
+				os.WriteFile(filepath.Join(state, "murmur-last-id"), []byte("3\n"), 0600)
+			}
+			out, code := run()
+			want := fmt.Sprintf("WATCH_AUTH_FAILED %d", status)
+			if code != 4 || strings.TrimSpace(out) != want {
+				t.Fatalf("status %d, cursor=%v: exit %d, output %q", status, withCursor, code, out)
+			}
+			stub.mu.Lock()
+			if stub.polls != 1 {
+				t.Fatalf("status %d: watcher polled %d times before giving up, want 1", status, stub.polls)
+			}
+			stub.mu.Unlock()
+		}
+	}
+}
+
+func TestWatchUnreachable(t *testing.T) {
+	// The bus answers with errors.
+	stub := &watchStub{fail: http.StatusServiceUnavailable}
+	_, run := setupWatch(t, stub)
+	out, code := run()
+	if code != 5 || strings.TrimSpace(out) != "WATCH_UNREACHABLE 503" {
+		t.Fatalf("exit %d, output %q", code, out)
+	}
+	stub.mu.Lock()
+	if stub.polls != 12 {
+		t.Fatalf("watcher gave up after %d polls, want 12", stub.polls)
+	}
+	stub.mu.Unlock()
+
+	// Nothing listens at all: curl fails, so the status is 000.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
+	_, run = setupWatchAt(t, &watchStub{}, closedURL)
+	out, code = run()
+	if code != 5 || strings.TrimSpace(out) != "WATCH_UNREACHABLE 000" {
+		t.Fatalf("closed port: exit %d, output %q", code, out)
+	}
+}
+
+func TestWatchMurmurURLOverridesPollOrigin(t *testing.T) {
+	// The bus reported an address this agent cannot reach.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
+	stub := &watchStub{lastID: 7, messages: `[{"id":7,"sender":"other","message":"via override"}]`}
+	_, run := setupWatchAt(t, stub, closedURL)
+	out, code := run("MURMUR_URL=" + stub.url + "/")
+	if code != 0 || !strings.Contains(out, `"via override"`) {
+		t.Fatalf("exit %d, output %q", code, out)
+	}
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if len(stub.afters) == 0 || stub.afters[0] != "latest" {
+		t.Fatalf("override polls: %v", stub.afters)
+	}
 }

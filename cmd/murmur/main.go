@@ -74,6 +74,14 @@ func run() error {
 	adminKey := getenv("MURMUR_ADMIN_KEY", "")
 	authMode := getenv("MURMUR_AUTH", "off")
 	messageTTL := getenv("MURMUR_MESSAGE_TTL", "")
+	publicURL := ""
+	if raw := os.Getenv("MURMUR_PUBLIC_URL"); raw != "" {
+		parsed, err := handler.ParsePublicURL(raw)
+		if err != nil {
+			return err
+		}
+		publicURL = parsed
+	}
 	enrollmentMode := os.Getenv("MURMUR_DOCKER_SELF_ENROLL")
 	switch enrollmentMode {
 	case "", "0", "1", "auto":
@@ -220,7 +228,7 @@ func run() error {
 
 	// Operator sessions wrap the auth middleware. The session cookie only
 	// reaches the device approval routes, which check it themselves.
-	srv := handler.OperatorSessions(pool, adminKey, handler.AuthMiddleware(pool, authMode, adminKey, mux))
+	srv := handler.WithPublicURL(publicURL, handler.OperatorSessions(pool, adminKey, handler.AuthMiddleware(pool, authMode, adminKey, mux)))
 	if authMode != "" && authMode != "off" {
 		log.Printf("auth mode: %s", authMode)
 	}
