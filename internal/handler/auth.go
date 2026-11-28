@@ -239,6 +239,8 @@ type keyLookup interface {
 
 func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A 401 from /mcp points MCP clients at the OAuth metadata.
+		w = withBearerChallenge(w, r)
 		key := requestKey(r)
 		// The machine claim route checks its own credential.
 		if r.Method == http.MethodPost && r.URL.Path == "/enroll" {
@@ -258,6 +260,12 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 				http.Error(w, "unauthorized: a machine credential only enrolls agents with POST /enroll", http.StatusUnauthorized)
 				return
 			}
+		}
+
+		// OAuth discovery and client registration come before any token.
+		if oauthMetadataRoute(r.URL.Path) || (r.Method == http.MethodPost && r.URL.Path == oauthRegisterPath) {
+			next.ServeHTTP(w, r)
+			return
 		}
 
 		switch r.URL.Path {
