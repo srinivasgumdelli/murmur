@@ -51,6 +51,19 @@ func (e *statusError) Error() string {
 }
 
 func (c *client) request(ctx context.Context, method, path, key string, body, out any) error {
+	return c.do(ctx, method, path, func(req *http.Request) { req.Header.Set("X-Murmur-Key", key) }, body, out)
+}
+
+// bearer sends a machine secret, which the bus accepts only on /enroll.
+func (c *client) bearer(ctx context.Context, method, path, secret string, body, out any) error {
+	return c.do(ctx, method, path, func(req *http.Request) {
+		if secret != "" {
+			req.Header.Set("Authorization", "Bearer "+secret)
+		}
+	}, body, out)
+}
+
+func (c *client) do(ctx context.Context, method, path string, auth func(*http.Request), body, out any) error {
 	var input io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -67,7 +80,7 @@ func (c *client) request(ctx context.Context, method, path, key string, body, ou
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Murmur-Key", key)
+	auth(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

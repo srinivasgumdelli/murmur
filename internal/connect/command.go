@@ -25,7 +25,7 @@ import (
 
 const usage = `Usage:
   murmur                                   Serve the Murmur bus
-  murmur enroll --agent NAME [--url URL]     Create or reuse a host-side credential
+  murmur enroll --agent NAME [--url URL] [--description TEXT]  Create or reuse a host-side credential
   murmur connect --agent NAME --workspace ID [--claude-hooks] -- COMMAND [ARGS...]
   murmur mcp-headers --agent NAME           Supply the saved header to an MCP client
   murmur watch --agent NAME [--codex-thread ID]
@@ -46,6 +46,8 @@ type options struct {
 	hooks              bool
 	tokenFile          string
 	pollURL            string
+	description        string
+	prefix             string
 }
 
 func Run(ctx context.Context, args []string) error {
@@ -70,6 +72,8 @@ func Run(ctx context.Context, args []string) error {
 	flags.StringVar(&o.dir, "profile-dir", os.Getenv("MURMUR_PROFILE_DIR"), "private credential directory")
 	if command == "connect" || command == "enroll" {
 		flags.StringVar(&o.enrollmentURL, "enrollment-url", "", "private Docker enrollment URL")
+		flags.StringVar(&o.description, "description", "", "machine description shown when approving a new machine (default user@hostname)")
+		flags.StringVar(&o.prefix, "prefix", "", "agent name prefix to request for a new machine (default user-host-)")
 	}
 	if command == "connect" {
 		flags.StringVar(&o.workspace, "workspace", os.Getenv("MURMUR_WORKSPACE"), "memory workspace ID")
@@ -135,6 +139,12 @@ func Run(ctx context.Context, args []string) error {
 		}
 		o.pollURL = poll
 		return watch(ctx, c, o, token.Token, os.Stdout)
+	}
+	if o.description == "" {
+		o.description = defaultDescription()
+	}
+	if o.prefix == "" {
+		o.prefix = defaultPrefix()
 	}
 	if o.url == "" {
 		return errors.New("provide --url or MURMUR_URL in a sandbox (for example, http://murmur:4444 on the Compose network)")
