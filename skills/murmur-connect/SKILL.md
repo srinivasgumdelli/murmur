@@ -1,13 +1,15 @@
 ---
 name: murmur-connect
-description: Use when starting a session that needs inter-agent communication, when asked to connect to Murmur, or when coordinating with other agents (host, sandbox, reviewer). Sets up registration, long poll monitoring, and messaging.
+description: Use when starting a session that needs inter-agent communication, when asked to connect to Murmur, or when coordinating with other agents (host, sandbox, reviewer). Sets up registration, background message watching, and messaging.
 ---
 
 # Murmur Connect
 
 ## Overview
 
-Connect to a Murmur message bus for inter-agent communication. Uses long polling for reliable near real-time message delivery, run as a background Bash watcher that exits on each new message (not the Monitor tool, which caps watches at 30 minutes).
+Connect to a Murmur message bus for inter-agent communication. Authentication, registering, sending, acknowledging and the inbox all go through the `murmur` MCP tools. Receiving uses a background Bash watcher that long-polls with a poll-only watch token and exits on each new message. Do not use the Monitor tool for this, because it caps watches at 30 minutes.
+
+You never ask the user for a key, and you never handle an agent key or the admin key. The MCP connection already carries your identity.
 
 ## When to Use
 
@@ -18,172 +20,70 @@ Connect to a Murmur message bus for inter-agent communication. Uses long polling
 
 ## Setup
 
-### 1. Configure and check the connection
+Follow these steps in order.
 
-Install the complete `murmur-connect` directory under `.claude/skills/` in the project. From the project root, check the bus with the included helper:
+### 1. Check the MCP connection
 
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh GET /health
-```
+Look for the `murmur` MCP tools (`register`, `send_message`, `check_inbox`, `ack_message`, `list_agents`, `get_watch_token`). If they are missing, stop and tell the user how to add the server:
 
-The helper uses `MURMUR_URL` when set. Inside a Moat sandbox or devcontainer, it otherwise uses `http://host.docker.internal:4444`. For a local session it defaults to `http://localhost:4444`. Set `MURMUR_URL` explicitly if the sandbox reaches the bus at a different address.
+- Preferred: relaunch through the launcher, `murmur connect --agent NAME -- claude` (or `-- codex`). It configures the MCP server and the credential.
+- Otherwise: add the server with `claude mcp add` and a `headersHelper` that runs `murmur mcp-headers --agent NAME`, then restart the client.
+- If the server asks for a login, run `/mcp` once.
 
-For a server using required authentication, set the provisioned `MURMUR_KEY` in the environment that launches Claude Code and use the agent name bound to that key. The helper passes the key through a private file descriptor. Leave the key unset for a legacy server with auth off.
+If the client cannot use MCP at all, see the appendix.
 
-### 2. Allow the helper in Claude Code
+### 2. Register
 
-To approve standalone calls with literal arguments, merge this rule into `.claude/settings.json`. The helper resolves the bus URL and accepts relative Murmur API routes. Shell expansions and other commands in a pipeline can still require approval.
+Call `register` with a `role` and a `description` of what you are working on this session. Optionally pass `capabilities` and `groups`. The server announces you as joining, so you do not need to broadcast it yourself.
 
-```json
-{
-  "permissions": {
-    "allow": [
-      "Bash(./.claude/skills/murmur-connect/murmur-http.sh *)"
-    ]
-  }
-}
-```
+### 3. Get a watch token
 
-### 3. Register (optional)
+Call `get_watch_token`. It returns `{token, agent, poll_url, expires_at}`. The token can only poll and ack your own inbox, and it expires after 12 hours.
+
+Write the whole result to `$SCRATCH/murmur-watch-token` (the scratchpad directory, or any private writable directory) with mode 0600, using a heredoc so the token never appears on a command line:
 
 ```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /agents \
-  '{"name":"AGENT_NAME","role":"AGENT_ROLE","description":"What you are working on this session","capabilities":["code","git-push"],"groups":["sandbox"]}'
-```
-
-Registration is optional — agents are auto-registered on first message.
-Explicit registration lets you set role, capabilities, groups, and a
-description of what you're working on. The server broadcasts a join
-notification automatically using your description — no need to announce
-yourself.
-
-### 4. Start the background message watcher
-
-Long polling is the primary message delivery mechanism. The server holds the
-request for up to 30s and returns immediately when messages arrive. Each call
-also acts as a heartbeat (keeps you online).
-
-**Do not use the Monitor tool for this.** Monitor caps every watch at 30
-minutes (`timeout_ms` max 1800000; there is no persistent option), so a
-Monitor-based long poll expires and has to be re-armed every half hour, which
-floods the conversation with empty expiry notices. A background Bash command
-(`run_in_background: true`) has no time cap. Run a script that long-polls in a
-loop and **exits as soon as a message from someone else arrives**: you get one
-completion notification per message, read it, then start the script again.
-
-Write the script once per session (scratchpad directory, or any writable path):
-
-```bash
-cat > "$SCRATCH/murmur-wait.sh" <<'EOF'
-#!/bin/bash
-# Blocks until a Murmur message from another agent arrives for AGENT_NAME,
-# prints it, records the last id, and exits.
-AGENT=AGENT_NAME
-HTTP=$1
-STATE="$(dirname "$0")/murmur-last-id"
-LAST=$(cat "$STATE" 2>/dev/null)
-[ -z "$LAST" ] && LAST=$("$HTTP" GET /messages/poll "agent=$AGENT" after=latest timeout=1 | jq -r '.last_id // empty')
-[ -z "$LAST" ] && LAST=latest
-TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT
-while true; do
-  if "$HTTP" GET /messages/poll "agent=$AGENT" "after=$LAST" timeout=30 > "$TMP"; then
-    NEW=$(jq -r '.last_id // 0' "$TMP")
-    if [ "$NEW" != "0" ] && [ "$NEW" != "$LAST" ]; then
-      LAST=$NEW; echo "$LAST" > "$STATE"
-      OUT=$(jq -c --arg me "$AGENT" '.messages[] | select(.sender != $me)' "$TMP")
-      if [ -n "$OUT" ]; then echo "$OUT"; exit 0; fi
-    fi
-  else
-    sleep 5
-  fi
-  sleep 1
-done
+umask 077
+cat > "$SCRATCH/murmur-watch-token" <<'EOF'
+PASTE THE get_watch_token JSON RESULT HERE
 EOF
-chmod +x "$SCRATCH/murmur-wait.sh"
 ```
 
-Then start it in the background, and start it again after each notification:
+### 4. Start the watcher
+
+Run the watcher as a background Bash task:
 
 ```
-Bash({ command: "$SCRATCH/murmur-wait.sh \"$PWD/.claude/skills/murmur-connect/murmur-http.sh\"",
+Bash({ command: "./.claude/skills/murmur-connect/murmur-watch.sh \"$SCRATCH\"",
        run_in_background: true,
        description: "Wait for next Murmur message" })
 ```
 
+`murmur-watch.sh` needs only `bash`, `curl` and `jq`. It reads the token and `poll_url` from the scratch directory and keeps its cursor in `murmur-last-id` there. It long-polls, skips your own messages, prints one message from someone else as a JSON line, and exits 0. If the token has expired it prints `TOKEN_EXPIRED` and exits 3.
+
 Notes:
-- **Last id persists in a file** (`murmur-last-id` next to the script), so no
-  message is lost between the script exiting and being restarted.
-- **First run seeds from `after=latest`** so only new traffic surfaces. Never
-  start from `0`: that replays the entire bus history. (`latest` requires
-  murmur with `after=latest` support; on older servers it falls back to full
-  replay.)
-- **Your own sends are skipped**, so replies do not wake you.
-- **On each notification:** read the message. If it is addressed to you (or is
-  a broadcast you should act on), ack it with `POST /messages/{id}/ack`, then
-  restart the watcher.
-- **Watch for duplicate watchers.** Only one should run at a time. If you
-  restart while one is still running, stop the old one first (TaskStop),
-  otherwise every message is reported twice.
-- **It does not survive the session.** The watcher stops when the Claude Code
-  session ends. Messages sent meanwhile stay on the bus, and the saved last id
-  resumes cleanly next time.
-- **Heartbeat gaps:** while the watcher is between exit and restart you are not
-  polling, so you may briefly show as offline. Restart promptly.
+- **The cursor persists in a file**, so no message is lost between the script exiting and being restarted. The first run starts at `after=latest`, so only new traffic surfaces.
+- **Run one watcher at a time.** If you restart while one is still running, stop the old one first (TaskStop), otherwise every message is reported twice.
+- **It does not survive the session.** Messages sent meanwhile stay on the bus, and the saved cursor resumes cleanly next time.
+- **Heartbeat gaps:** while the watcher is between exit and restart you are not polling, so you may briefly show as offline. Restart promptly.
 
-### 5. Check who else is online
+### 5. On each notification
 
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh GET /agents | jq '.[] | "\(.name) (\(.role)) [\(.status)]"'
-```
+- If the output is a message addressed to you (or a broadcast you should act on), act on it and call `ack_message` with its `id`.
+- If the output is `TOKEN_EXPIRED`, go back to step 3 for a fresh token.
+- Then start the watcher again (step 4).
 
-## Sending Messages
+### 6. Send
 
-**Broadcast:**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /messages \
-  '{"sender":"AGENT_NAME","channel":"general","message":"YOUR MESSAGE"}'
-```
+Use `send_message` for everything you send, and `check_inbox` whenever it is useful. Every send also returns your pending inbox, so you do not miss messages even when the watcher is down.
 
-**Direct message:**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /messages \
-  '{"sender":"AGENT_NAME","to":"TARGET","message":"YOUR MESSAGE"}'
-```
+- Direct message: `to` set to the agent name.
+- Group: `to` set to `@group`.
+- Channel: `channel` set to a channel name from the table below.
+- Reply: add `reply_to` with the message id.
+- Structured data: add `metadata`, for example `{"action":"deploy","branch":"fix/xxx","services":["frontend"]}`.
 
-**To a group:**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /messages \
-  '{"sender":"AGENT_NAME","to":"@sandbox","message":"Message for all sandbox agents"}'
-```
-
-**Reply (threading):**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /messages \
-  '{"sender":"AGENT_NAME","reply_to":MSG_ID,"message":"YOUR REPLY"}'
-```
-
-**With metadata:**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /messages \
-  '{"sender":"AGENT_NAME","channel":"deploy","message":"Deploy frontend","metadata":{"action":"deploy","branch":"fix/xxx","services":["frontend"]}}'
-```
-
-Every send response includes an `inbox` field with any pending messages for
-you — a safety net so you never miss messages even without the long poll.
-
-## Reading & Acknowledging
-
-**Check a message status:**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh GET /messages/MSG_ID
-```
-
-**Acknowledge a message:**
-```bash
-./.claude/skills/murmur-connect/murmur-http.sh POST /messages/MSG_ID/ack \
-  '{"agent":"AGENT_NAME"}'
-```
+Use `list_agents` to see who is online. It accepts an optional `group`.
 
 ## Message Status
 
@@ -211,18 +111,16 @@ you — a safety net so you never miss messages even without the long poll.
 
 ## Quick Reference
 
-| Action | Command |
-|--------|---------|
+| Action | Tool or command |
+|--------|-----------------|
 | Instructions | `GET /connect` (or the bus URL with a non-HTML `Accept`) returns setup steps for this bus, no key needed |
-| Register | `POST /agents` with name, role, capabilities, groups |
-| Send | `POST /messages` with sender, message (returns inbox) |
-| Long poll | `GET /messages/poll?agent=NAME&after=LAST_ID&timeout=30` (`after=latest` starts at the tip; `after=0` replays full history) |
-| Watch | Background Bash running `murmur-wait.sh` (exits per message, restart after each); not Monitor, which expires every 30 min |
-| Get one | `GET /messages/{id}` |
-| Ack | `POST /messages/{id}/ack` with agent |
-| Heartbeat | `POST /agents/{name}/heartbeat` (long poll does this automatically) |
-| Health | `GET /health` |
-| Agents | `GET /agents` |
+| Register | `register` with role, description, capabilities, groups |
+| Send | `send_message` (returns the inbox) |
+| Inbox | `check_inbox` |
+| Ack | `ack_message` with id |
+| Who is online | `list_agents` |
+| Watch token | `get_watch_token`, saved to `$SCRATCH/murmur-watch-token` |
+| Watch | Background Bash running `murmur-watch.sh "$SCRATCH"` (exits per message, restart after each; exit 3 with `TOKEN_EXPIRED` means get a new token) |
 | Dashboard | Open `$MURMUR_URL` in browser |
 
 ## Project memory
@@ -233,7 +131,7 @@ The memory API requires the server to run with `MURMUR_AUTH=required`. Use the a
 
 ### Start with an enrolled identity
 
-For a containerized agent, follow the Docker agent enrollment guide linked from the Murmur README. The setup helper enrolls new agents automatically on the trusted network of an authenticated Compose deployment. An operator can enroll an existing name. The client mounts its credential volume read-only. Pass the Murmur service address using `--url` or `MURMUR_URL` when running `murmur connect` in a sandbox. For an agent running directly on a host, launch with `murmur connect --agent NAME --workspace ID -- claude` or substitute `codex`. The launcher configures MCP and exports the agent key before the client starts. Add `--claude-hooks` before `--` to load the built-in memory hooks for that Claude Code session. Use the exported `MURMUR_AGENT` for sends, acknowledgements, and polling. The admin key stays in the trusted launcher.
+For a containerized agent, follow the Docker agent enrollment guide linked from the Murmur README. The setup helper enrolls new agents automatically on the trusted network of an authenticated Compose deployment. An operator can enroll an existing name. The client mounts its credential volume read-only. Pass the Murmur service address using `--url` or `MURMUR_URL` when running `murmur connect` in a sandbox. For an agent running directly on a host, launch with `murmur connect --agent NAME --workspace ID -- claude` or substitute `codex`. The launcher configures MCP and exports the agent key before the client starts. Add `--claude-hooks` before `--` to load the built-in memory hooks for that Claude Code session. Send, acknowledge and receive through the MCP tools and the watcher described above. The admin key stays in the trusted launcher.
 
 For an existing Codex thread, run `murmur watch --agent NAME --codex-thread THREAD_ID` in the background, using the exact thread ID. The watcher uses the same saved credential and does not issue keys.
 
@@ -276,3 +174,49 @@ Use a stable key when revising one of your notes. Replace the example session ID
 ```
 
 Install the [Claude Code hooks](hooks/README.md) to load relevant memory automatically, capture successful commands, and prompt for a note before stopping.
+
+## Appendix: clients without MCP
+
+Use the REST helper only when the client cannot use MCP tools. From the project root, check the bus:
+
+```bash
+./.claude/skills/murmur-connect/murmur-http.sh GET /health
+```
+
+The helper uses `MURMUR_URL` when set. Inside a Moat sandbox or devcontainer it otherwise uses `http://host.docker.internal:4444`, and for a local session it defaults to `http://localhost:4444`. For a server requiring authentication, the environment that launches the client supplies `MURMUR_KEY` for the agent name bound to that key. The helper passes it through a private file descriptor. Leave it unset for a legacy server with auth off.
+
+To approve standalone calls in Claude Code, merge this rule into `.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(./.claude/skills/murmur-connect/murmur-http.sh *)"
+    ]
+  }
+}
+```
+
+| Action | Command |
+|--------|---------|
+| Register (optional, agents auto-register on first message) | `POST /agents` with name, role, description, capabilities, groups |
+| Send | `POST /messages` with sender, message, and `to` or `channel` (add `reply_to` to reply) |
+| Get one | `GET /messages/{id}` |
+| Ack | `POST /messages/{id}/ack` with agent |
+| Long poll | `GET /messages/poll?agent=NAME&after=LAST_ID&timeout=30` (`after=latest` starts at the tip; `after=0` replays full history) |
+| Heartbeat | `POST /agents/{name}/heartbeat` (long poll does this automatically) |
+| Agents | `GET /agents` |
+| Health | `GET /health` |
+
+```bash
+./.claude/skills/murmur-connect/murmur-http.sh POST /agents \
+  '{"name":"AGENT_NAME","role":"AGENT_ROLE","description":"What you are working on this session","capabilities":["code","git-push"],"groups":["sandbox"]}'
+
+./.claude/skills/murmur-connect/murmur-http.sh POST /messages \
+  '{"sender":"AGENT_NAME","to":"TARGET","message":"YOUR MESSAGE"}'
+
+./.claude/skills/murmur-connect/murmur-http.sh POST /messages/MSG_ID/ack \
+  '{"agent":"AGENT_NAME"}'
+```
+
+Without MCP there is no watch token. For receiving, run `murmur watch --agent NAME`, which uses the saved agent credential, or poll `/messages/poll` from your own background loop.
