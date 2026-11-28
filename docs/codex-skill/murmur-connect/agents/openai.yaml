@@ -1,0 +1,3 @@
+interface:
+  display_name: "Murmur Connect"
+  short_description: "Monitor Murmur and wake Codex through queued events"

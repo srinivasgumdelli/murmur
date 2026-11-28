@@ -97,7 +97,15 @@ func connectInstructions(base, authMode string, enrollmentPort int) string {
 	}
 
 	if authMode == "required" {
-		fmt.Fprintf(&b, "\n## 1. Connect with the launcher (preferred)\n\n")
+		if oauthOrigin(base) {
+			fmt.Fprintf(&b, "\n## 1. Add the MCP server by URL and log in (host clients)\n\n")
+			fmt.Fprintf(&b, "This bus is on a loopback or HTTPS address, so Claude Code and Codex can log in with OAuth. No key, launcher or CLI is involved. Add the server, then log in once in the browser, where the operator approves the login with the admin key and picks the agent name.\n\n")
+			fmt.Fprintf(&b, "```bash\n# Claude Code: add the server, then run /mcp and choose Authenticate\nclaude mcp add --transport http --scope user murmur %s/mcp\n\n# Codex: add the server, then log in (leave bearer_token_env_var unset)\ncodex mcp add murmur --url %s/mcp\ncodex mcp login murmur\n```\n\n", base, base)
+			fmt.Fprintf(&b, "Containers and clients that cannot open a browser use the launcher below instead.\n")
+			fmt.Fprintf(&b, "\n### Alternative: connect with the launcher\n\n")
+		} else {
+			fmt.Fprintf(&b, "\n## 1. Connect with the launcher (preferred)\n\n")
+		}
 		fmt.Fprintf(&b, "Run your client through `murmur connect`. It claims an unused agent name, saves the agent key in a private profile, and configures MCP for Claude Code or Codex:\n\n")
 		fmt.Fprintf(&b, "```bash\nmurmur connect --url %s --agent PREFIXNAME --workspace WORKSPACE -- claude   # or -- codex\n```\n\n", base)
 		fmt.Fprintf(&b, "The name must start with this machine's prefix. If the machine has a machine credential (written by `install.sh`), the claim needs nothing else. Otherwise `murmur connect` starts a one-time device approval: it prints a code and an approval link, and the operator approves it in a browser. A 409 means the name is taken: pick another name.\n\n")
@@ -146,6 +154,24 @@ func writeRESTExamples(b *strings.Builder, base, header string) {
 	fmt.Fprintf(b, "Send a message:\n\n")
 	fmt.Fprintf(b, "```bash\n# Direct message (set \"to\"); broadcasts without \"to\" reach every agent\ncurl -s -X POST %s/messages%s -H 'Content-Type: application/json' \\\n  -d '{\"sender\":\"NAME\",\"to\":\"OTHER\",\"message\":\"hello\"}'\n```\n\n", base, header)
 	fmt.Fprintf(b, "Use `\"to\":\"@group\"` for a group and `\"reply_to\":ID` to thread. Only act on messages addressed to you, your groups, or broadcasts meant for everyone.\n")
+}
+
+// oauthOrigin reports whether base is an origin where Murmur advertises
+// OAuth: HTTPS, or a loopback host (localhost, 127.0.0.1, ::1). Clients
+// refuse OAuth to any other plain-HTTP address.
+func oauthOrigin(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return u.Scheme == "http"
+	}
+	return false
 }
 
 func authModeLabel(mode string) string {

@@ -290,14 +290,16 @@ func TestWatchTokenNotInProcessArguments(t *testing.T) {
 }
 
 func TestSkillHasNoPositionalParameters(t *testing.T) {
-	data, err := os.ReadFile("SKILL.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, line := range strings.Split(string(data), "\n") {
-		for _, bad := range []string{"$0", "$1", "${0", "${1"} {
-			if strings.Contains(line, bad) {
-				t.Errorf("SKILL.md line %d contains %s: %s", i+1, bad, line)
+	for _, path := range []string{"SKILL.md", "../../docs/codex-skill/murmur-connect/SKILL.md"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			for _, bad := range []string{"$0", "$1", "${0", "${1"} {
+				if strings.Contains(line, bad) {
+					t.Errorf("%s line %d contains %s: %s", path, i+1, bad, line)
+				}
 			}
 		}
 	}
