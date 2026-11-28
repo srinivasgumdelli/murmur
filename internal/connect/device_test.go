@@ -263,6 +263,21 @@ func TestDeviceFlowFailures(t *testing.T) {
 	}
 }
 
+func TestDeviceFlowRateLimited(t *testing.T) {
+	fastDevice(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"error":"slow_down"}`)
+	}))
+	t.Cleanup(server.Close)
+	c, _ := newClient(server.URL)
+	_, err := deviceFlow(t.Context(), c, options{description: "me@box", prefix: "me-box-"})
+	if err == nil || !strings.Contains(err.Error(), "wait a few minutes") {
+		t.Fatalf("rate-limited device request: got %v", err)
+	}
+}
+
 func TestDeviceFlowStopsAtLocalDeadline(t *testing.T) {
 	fastDevice(t)
 	c, polls := deviceServer(t, nil, 1)

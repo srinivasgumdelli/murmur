@@ -148,6 +148,10 @@ func deviceFlow(ctx context.Context, c *client, o options) (machineCredential, e
 	if err := c.bearer(ctx, http.MethodPost, "/device/code", "", map[string]string{
 		"description": o.description, "prefix": o.prefix,
 	}, &grant); err != nil {
+		var status *statusError
+		if errors.As(err, &status) && status.code == http.StatusTooManyRequests {
+			return machineCredential{}, errors.New("the bus refused more approval requests from this address for now; wait a few minutes and run the command again")
+		}
 		return machineCredential{}, fmt.Errorf("request machine approval: %w", err)
 	}
 	if grant.DeviceCode == "" || grant.UserCode == "" || grant.VerificationURI == "" {

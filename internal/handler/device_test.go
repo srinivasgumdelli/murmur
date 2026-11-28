@@ -486,6 +486,36 @@ func TestDeviceApproval(root *testing.T) {
 		expect(h.required, keys, http.StatusCreated)
 		// A key header takes precedence over the cookie.
 		expect(h.required, call{method: http.MethodGet, path: "/machine-credentials", key: "mmr_wrong", session: operator}, http.StatusUnauthorized)
+
+		// A machine secret or a watch token is never upgraded by the cookie.
+		rec = expect(h.required, call{method: http.MethodPost, path: "/machine-credentials", key: admin, body: `{"prefix":"upgrade-","description":"d"}`}, http.StatusCreated)
+		var machine struct {
+			Secret string `json:"secret"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &machine); err != nil {
+			t.Fatal(err)
+		}
+		watch, err := generateWatchToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO watch_tokens (token_hash, agent, expires_at) VALUES ($1, 'cookie-agent', now() + interval '1 hour')`, hashKey(watch)); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{machine.Secret, watch} {
+			for _, handler := range []http.Handler{h.required, h.off} {
+				// With chat auth off a watch token is just an unknown key, so
+				// the refusal may be 403 rather than 401.
+				for _, c := range []call{
+					{method: http.MethodGet, path: "/machine-credentials", key: key, session: operator},
+					{method: http.MethodPost, path: "/device/approve", key: key, session: operator, csrf: operator.csrf, body: `{"user_code":"BCDF-GHJK","prefix":"x-"}`},
+				} {
+					if rec := send(handler, c); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+						t.Fatalf("%s %s with %.4s key and cookie returned %d", c.method, c.path, key, rec.Code)
+					}
+				}
+			}
+		}
 	})
 
 	run("sign-in", func() {
