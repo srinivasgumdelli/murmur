@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -57,7 +58,21 @@ func registerAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	if !checkAgent(w, r, req.Name) {
 		return
 	}
-	actor := principalFromContext(r.Context())
+	a, err := registerProfile(r.Context(), pool, principalFromContext(r.Context()), req)
+	if err != nil {
+		writeRequestError(w, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(a)
+}
+
+// registerProfile upserts the profile for req.Name on behalf of actor and
+// announces the agent as joining. The caller checks that actor may register
+// req.Name. POST /agents and the register tool both use it.
+func registerProfile(ctx context.Context, pool *pgxpool.Pool, actor principal, req registerAgentRequest) (model.Agent, error) {
 	if req.Capabilities == nil {
 		req.Capabilities = []string{}
 	}
@@ -68,23 +83,23 @@ func registerAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	var a model.Agent
 	// Hold the per-name lock that private claims take, so a claim for a
 	// case variant cannot commit alongside this registration.
-	err := pgx.BeginFunc(r.Context(), pool, func(tx pgx.Tx) error {
-		if err := lockAgentName(r.Context(), tx, req.Name); err != nil {
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if err := lockAgentName(ctx, tx, req.Name); err != nil {
 			return err
 		}
 		// A request queued behind a reclaim must not restore the claimant's
 		// metadata with a key that the reclaim just revoked.
-		if revoked, err := keyRevoked(r.Context(), tx, actor); err != nil {
+		if revoked, err := keyRevoked(ctx, tx, actor); err != nil {
 			return err
 		} else if revoked {
 			return errKeyRevoked
 		}
 		if actor.admin {
-			if err := checkSelfEnrolledVariant(r.Context(), tx, req.Name); err != nil {
+			if err := checkSelfEnrolledVariant(ctx, tx, req.Name); err != nil {
 				return err
 			}
 		}
-		return tx.QueryRow(r.Context(),
+		return tx.QueryRow(ctx,
 			`INSERT INTO agents (name, session_id, role, description, capabilities, groups, status, last_seen, memory_lead)
 		 VALUES ($1, gen_random_uuid()::text, $2, $3, $4, $5, 'online', now(), $6 AND $2 = 'lead')
 		 ON CONFLICT (name) DO UPDATE SET
@@ -103,28 +118,23 @@ func registerAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 		).Scan(&a.Name, &a.SessionID, &a.Role, &a.Description, &a.Capabilities, &a.Groups, &a.Status, &a.LastSeen)
 	})
 	if errors.Is(err, errKeyRevoked) {
-		http.Error(w, "unauthorized: valid Murmur key required; GET /connect for setup instructions", http.StatusUnauthorized)
-		return
+		return model.Agent{}, &requestError{status: http.StatusUnauthorized, message: "unauthorized: valid Murmur key required; GET /connect for setup instructions"}
 	}
 	if errors.Is(err, errSelfEnrolledVariant) {
-		http.Error(w, "a self-enrolled agent already uses "+req.Name+" in another letter case; reclaim or delete that agent first", http.StatusConflict)
-		return
+		return model.Agent{}, &requestError{status: http.StatusConflict, message: "a self-enrolled agent already uses " + req.Name + " in another letter case; reclaim or delete that agent first"}
 	}
 	if errors.Is(err, pgx.ErrNoRows) && actor.admin {
 		// The self-enrolled guard is the only way an admin upsert matches no
 		// row. Registering over a claim would otherwise look like reserving
 		// the name while the claimant keeps its key.
-		http.Error(w, "agent "+req.Name+" claimed its name through private enrollment; check who holds its key, then send confirm_self_enrolled:true, or reclaim it with POST /keys", http.StatusConflict)
-		return
+		return model.Agent{}, &requestError{status: http.StatusConflict, message: "agent " + req.Name + " claimed its name through private enrollment; check who holds its key, then send confirm_self_enrolled:true, or reclaim it with POST /keys"}
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		http.Error(w, "forbidden: a memory lead can rejoin with its own key and assigned role, or be registered by an admin", http.StatusForbidden)
-		return
+		return model.Agent{}, &requestError{status: http.StatusForbidden, message: "forbidden: a memory lead can rejoin with its own key and assigned role, or be registered by an admin"}
 	}
 	if err != nil {
 		log.Printf("upsert agent: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return model.Agent{}, errInternal
 	}
 
 	joinMsg := a.Name + " joined"
@@ -133,23 +143,33 @@ func registerAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	} else {
 		joinMsg += " (" + a.Role + ")"
 	}
-	postSystemMessage(r.Context(), pool, joinMsg)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(a)
+	postSystemMessage(ctx, pool, joinMsg)
+	return a, nil
 }
 
 func listAgents(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
-	rows, err := pool.Query(r.Context(),
+	agents, err := agentRoster(r.Context(), pool, principalFromContext(r.Context()).admin, "")
+	if err != nil {
+		writeRequestError(w, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(agents)
+}
+
+// agentRoster lists agents, most recently seen first, optionally only the
+// members of one group. Key and enrollment details are shown only to admins.
+// GET /agents and the list_agents tool both use it.
+func agentRoster(ctx context.Context, pool *pgxpool.Pool, admin bool, group string) ([]model.Agent, error) {
+	rows, err := pool.Query(ctx,
 		`SELECT name, session_id, role, description, capabilities, groups, status, last_seen, memory_lead,
 		    CASE WHEN $1 THEN EXISTS (SELECT 1 FROM api_keys WHERE agent = agents.name) END,
 		    CASE WHEN $1 THEN self_enrolled END
-		 FROM agents ORDER BY last_seen DESC`, principalFromContext(r.Context()).admin)
+		 FROM agents WHERE $2 = '' OR $2 = ANY(groups) ORDER BY last_seen DESC`, admin, group)
 	if err != nil {
 		log.Printf("query agents: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return nil, errInternal
 	}
 	defer rows.Close()
 
@@ -158,22 +178,18 @@ func listAgents(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 		var a model.Agent
 		if err := rows.Scan(&a.Name, &a.SessionID, &a.Role, &a.Description, &a.Capabilities, &a.Groups, &a.Status, &a.LastSeen, &a.MemoryLead, &a.KeyEnrolled, &a.SelfEnrolled); err != nil {
 			log.Printf("scan agent: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
+			return nil, errInternal
 		}
 		agents = append(agents, a)
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("list agents: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return nil, errInternal
 	}
 	if agents == nil {
 		agents = []model.Agent{}
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(agents)
+	return agents, nil
 }
 
 func deleteAgent(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request, name string) {
