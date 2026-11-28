@@ -60,9 +60,9 @@ if (request) {
       for (const button of buttons) button.disabled = false;
     }
   };
-  form.addEventListener("submit", event => {
-    event.preventDefault();
-    decide("approve");
-  });
+  // Approve and Deny are plain buttons and the key field has no name, so no
+  // native form submission can carry the admin key, even without this script.
+  form.addEventListener("submit", event => event.preventDefault());
+  document.getElementById("approve-button").addEventListener("click", () => decide("approve"));
   document.getElementById("deny").addEventListener("click", () => decide("deny"));
 }

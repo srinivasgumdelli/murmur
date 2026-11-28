@@ -49,7 +49,7 @@
         <dt>Source address</dt><dd>{{.Source}}</dd>
         <dt>Expires</dt><dd>{{.ExpiresAt}} ({{.ExpiresIn}})</dd>
       </dl>
-      <form id="decision">
+      <form id="decision" method="post" action="/approve">
         <label for="prefix">Agent name prefix</label>
         <p class="hint">The machine may claim unused names that start with this prefix. Requested: <code>{{.Prefix}}</code></p>
         <div class="form-row">
@@ -58,8 +58,8 @@
         <label for="approve-key">Admin key</label>
         <p class="hint">Approving mints a credential, so it needs the admin key again. Denying does not.</p>
         <div class="form-row">
-          <input id="approve-key" name="admin_key" type="password" autocomplete="off" spellcheck="false" required>
-          <button class="button button-primary" type="submit" value="approve">Approve</button>
+          <input id="approve-key" type="password" autocomplete="off" spellcheck="false" required>
+          <button id="approve-button" class="button button-primary" type="button">Approve</button>
           <button id="deny" class="button" type="button">Deny</button>
         </div>
       </form>

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -324,6 +325,17 @@ func TestDeviceApproval(root *testing.T) {
 		}
 		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") {
 			t.Fatalf("approval page CSP %q", csp)
+		}
+		// No native form submission can carry the admin key: its field has
+		// no name, the form posts rather than gets, and it has no submit
+		// button, so a page without its script cannot put the key in a URL.
+		keyInput := regexp.MustCompile(`<input id="approve-key"[^>]*>`).FindString(page)
+		decision := regexp.MustCompile(`(?s)<form id="decision"[^>]*>.*?</form>`).FindString(page)
+		if keyInput == "" || strings.Contains(keyInput, "name=") || !strings.Contains(keyInput, `type="password"`) || !strings.Contains(keyInput, `autocomplete="off"`) {
+			t.Fatalf("admin key input %q", keyInput)
+		}
+		if decision == "" || !strings.Contains(decision, `method="post"`) || strings.Contains(decision, `type="submit"`) || strings.Contains(decision, `name="admin_key"`) {
+			t.Fatalf("decision form can submit natively:\n%s", decision)
 		}
 
 		rec = decide(h.required, operator, "approve", code.UserCode, "sri-laptop-", http.StatusOK)
