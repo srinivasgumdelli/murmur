@@ -284,7 +284,11 @@ func (s *sessionIdentities) bind(ctx context.Context, p principal, ss *mcp.Serve
 	s.holders[key] = nameHolder{id, p.oauthGrant}
 	s.mu.Unlock()
 
-	lead, err := claimSessionAgent(ctx, s.pool, p, name)
+	var evictIdle time.Duration
+	if evict != "" {
+		evictIdle = s.idle
+	}
+	lead, err := claimSessionAgent(ctx, s.pool, p, name, evictIdle)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
@@ -345,19 +349,34 @@ func (s *sessionIdentities) check(ctx context.Context, p principal, name string)
 // prefix, unless it has agent keys. An agent of a live grant, a key or a machine, a
 // reserved name and a letter-case look-alike are refused; the only name
 // outside the prefix is the grant's legacy agent.
-func claimSessionAgent(ctx context.Context, pool *pgxpool.Pool, p principal, name string) (bool, error) {
+//
+// evictIdle is set when this claim takes the name from an idle session of
+// the same grant. The claim then fails with errSessionNameInUse if the
+// agent's watcher polled within evictIdle, and otherwise deletes the
+// agent's watch tokens, so the old session's watcher stops.
+func claimSessionAgent(ctx context.Context, pool *pgxpool.Pool, p principal, name string, evictIdle time.Duration) (bool, error) {
 	var lead bool
 	if p.oauthLegacy != "" && name == p.oauthLegacy {
-		err := pool.QueryRow(ctx, `SELECT COALESCE(a.memory_lead AND a.role = 'lead', false)
-			FROM oauth_grants g JOIN agents a ON a.name = g.agent WHERE g.id = $1 AND g.revoked_at IS NULL`, p.oauthGrant).Scan(&lead)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, &sessionNameRefused{name, "no longer exists"}
+		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			err := tx.QueryRow(ctx, `SELECT COALESCE(a.memory_lead AND a.role = 'lead', false)
+				FROM oauth_grants g JOIN agents a ON a.name = g.agent WHERE g.id = $1 AND g.revoked_at IS NULL`, p.oauthGrant).Scan(&lead)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return &sessionNameRefused{name, "no longer exists"}
+			}
+			if err != nil {
+				return err
+			}
+			return evictWatcher(ctx, tx, name, evictIdle)
+		})
+		var refused *sessionNameRefused
+		switch {
+		case err == nil:
+			return lead, nil
+		case errors.As(err, &refused), errors.Is(err, errSessionNameInUse):
+			return false, err
 		}
-		if err != nil {
-			log.Printf("session identity: look up legacy agent: %v", err)
-			return false, errInternal
-		}
-		return lead, nil
+		log.Printf("session identity: look up legacy agent: %v", err)
+		return false, errInternal
 	}
 	if !nameUnderPrefix(name, p.oauthPrefix) || !model.ValidAgentName(name) || strings.EqualFold(name, "system") {
 		return false, &sessionNameRefused{name, "is not a valid agent name under " + p.oauthPrefix}
@@ -387,7 +406,7 @@ func claimSessionAgent(ctx context.Context, pool *pgxpool.Pool, p principal, nam
 		if err == nil {
 			switch {
 			case grant != nil && *grant == p.oauthGrant:
-				return nil
+				return evictWatcher(ctx, tx, name, evictIdle)
 			case grant != nil && orphaned && !keyed && oldPrefix == p.oauthPrefix:
 				// Its grant was revoked or abandoned, as a logout leaves it.
 				// A login with the same prefix takes the agent over, and the
@@ -419,11 +438,32 @@ func claimSessionAgent(ctx context.Context, pool *pgxpool.Pool, p principal, nam
 	switch {
 	case err == nil:
 		return lead, nil
-	case errors.As(err, &refused), errors.Is(err, errKeyRevoked):
+	case errors.As(err, &refused), errors.Is(err, errKeyRevoked), errors.Is(err, errSessionNameInUse):
 		return false, err
 	}
 	log.Printf("session identity: claim agent: %v", err)
 	return false, errInternal
+}
+
+// evictWatcher, for a claim that takes name from an idle session (idle >
+// 0), refuses when one of the agent's watch tokens was used within idle,
+// since a running watcher keeps its session alive, and otherwise deletes
+// the agent's watch tokens. A watch token records its use at most once a
+// minute.
+func evictWatcher(ctx context.Context, tx pgx.Tx, name string, idle time.Duration) error {
+	if idle <= 0 {
+		return nil
+	}
+	var watching bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM watch_tokens WHERE agent = $1 AND expires_at > now()
+		AND last_used_at > now() - make_interval(secs => $2))`, name, idle.Seconds()).Scan(&watching); err != nil {
+		return err
+	}
+	if watching {
+		return errSessionNameInUse
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM watch_tokens WHERE agent = $1`, name)
+	return err
 }
 
 // oauthGrantLiveSQL is true for a grant g that is not revoked and not

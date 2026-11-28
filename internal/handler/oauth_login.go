@@ -299,16 +299,17 @@ func suggestOAuthPrefix(clientName string) string {
 
 // oauthPrefixNotice explains why a prefix cannot be approved, or returns ""
 // for a valid one. Prefixes follow the machine-credential rules, and only
-// one live grant may hold a prefix: none may equal, contain or be contained
-// in another live grant's prefix.
+// one live grant may hold a prefix: none may equal, start with or be the
+// start of another live grant's prefix, since both could then name the same
+// agents. claude- and sri-claude- coexist.
 func oauthPrefixNotice(ctx context.Context, db keyLookup, prefix string) (string, error) {
 	if !validMachinePrefix(prefix) {
 		return "A prefix must be a valid agent name of at most 64 characters that ends in '-', such as sri-claude-, and cannot stand for system.", nil
 	}
 	var other string
 	err := db.QueryRow(ctx, `SELECT COALESCE(g.prefix, g.agent || '-') FROM oauth_grants g
-		WHERE `+oauthGrantLiveSQL+` AND (strpos(lower(COALESCE(g.prefix, g.agent || '-')), lower($1)) > 0
-			OR strpos(lower($1), lower(COALESCE(g.prefix, g.agent || '-'))) > 0)
+		WHERE `+oauthGrantLiveSQL+` AND (left(lower(COALESCE(g.prefix, g.agent || '-')), length($1)) = lower($1)
+			OR left(lower($1), length(COALESCE(g.prefix, g.agent || '-'))) = lower(COALESCE(g.prefix, g.agent || '-')))
 		ORDER BY g.id LIMIT 1`, prefix).Scan(&other)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil

@@ -852,7 +852,7 @@ func TestOAuthConsent(t *testing.T) {
 		if !strings.Contains(page, "Another live login uses the prefix alice-") {
 			t.Fatal("consent page does not flag a taken prefix")
 		}
-		for _, prefix := range []string{"alice-", "ALICE-", "lice-", "x-alice-", "alice-x-"} {
+		for _, prefix := range []string{"alice-", "ALICE-", "alice-x-", "Alice-Team-"} {
 			if _, out := b.decide("approve", map[string]any{"request": next, "prefix": prefix}, http.StatusConflict); !strings.Contains(out, "overlaps") {
 				t.Fatalf("prefix %s: %s", prefix, out)
 			}
@@ -860,6 +860,15 @@ func TestOAuthConsent(t *testing.T) {
 		// Revoking the grant frees its prefix.
 		b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE prefix = 'alice-'`)
 		b.approve(next, "alice-")
+		// Only prefixes that start one another overlap: claude- and
+		// sri-claude- coexist, and so do names under them.
+		b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), "sri-claude-")
+		b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), "claude-")
+		b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), "lice-")
+		sri := b.startLogin(b.authorizeParams(clientID, redirect))
+		if _, out := b.decide("approve", map[string]any{"request": sri, "prefix": "sri-"}, http.StatusConflict); !strings.Contains(out, "sri-claude-") {
+			t.Fatalf("sri- next to sri-claude-: %s", out)
+		}
 	})
 
 	t.Run("expired request", func(t *testing.T) {

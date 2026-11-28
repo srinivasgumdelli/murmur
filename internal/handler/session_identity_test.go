@@ -464,7 +464,7 @@ func TestSessionIdleTakeover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	limit := sessionIdleLimit
-	sessionIdleLimit = 200 * time.Millisecond
+	sessionIdleLimit = 2 * time.Second
 	b := sessionTestBus(t, ctx)
 	sessionIdleLimit = limit
 	_, token := b.grant("idle-", "")
@@ -478,9 +478,26 @@ func TestSessionIdleTakeover(t *testing.T) {
 	if text := b.call(fresh, "register", map[string]any{"role": "coding-agent"}, true); text != errSessionNameInUse.Error() {
 		t.Fatalf("active holder: %q", text)
 	}
-	time.Sleep(300 * time.Millisecond)
+	// A running watcher keeps the holder active, even with no tool calls.
+	watch := decodeJSON[watchTokenOutput](t, b.call(old, "get_watch_token", nil, false))
+	time.Sleep(2200 * time.Millisecond)
+	poll := func() int {
+		status, _ := b.rest(http.MethodGet, "/messages/poll?agent=idle-orbit&after=latest&timeout=1", watch.Token, "")
+		return status
+	}
+	if status := poll(); status != http.StatusOK {
+		t.Fatalf("poll: %d", status)
+	}
+	if text := b.call(fresh, "register", map[string]any{"role": "coding-agent"}, true); text != errSessionNameInUse.Error() {
+		t.Fatalf("holder with a live watcher: %q", text)
+	}
+	// Idle in both ways: the name goes, and so does the old watcher's token.
+	time.Sleep(2200 * time.Millisecond)
 	if got := b.enter(fresh); got != "idle-orbit" || b.watchAgent(fresh) != "idle-orbit" {
 		t.Fatalf("takeover got %s", got)
+	}
+	if status := poll(); status != http.StatusUnauthorized {
+		t.Fatalf("evicted watcher's token: %d", status)
 	}
 	for _, tool := range []string{"check_inbox", "get_watch_token"} {
 		if text := b.call(old, tool, nil, true); text != errSessionTakenOver.Error() {
@@ -495,7 +512,7 @@ func TestSessionIdleTakeover(t *testing.T) {
 	// Another grant's idle session never loses a name to it: the database
 	// refuses, and the holder keeps acting.
 	_, other := b.grant("idle-", "")
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(2200 * time.Millisecond)
 	if text := b.call(b.rootsSession(other, "file:///w/orbit"), "register", map[string]any{"role": "coding-agent"}, true); !strings.Contains(text, "belongs to another agent") {
 		t.Fatalf("other grant: %q", text)
 	}
