@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -76,12 +77,15 @@ func httpsOrLoopback(rawURL string) bool {
 	return false
 }
 
-// oauthIssuer returns the bus's public origin, which is the OAuth issuer,
-// and whether OAuth is advertised on it. On a plain-HTTP non-loopback
-// origin the clients refuse OAuth, so Murmur doesn't offer it there.
-func oauthIssuer(r *http.Request) (string, bool) {
+// oauthAdvertised returns the bus's public origin, which is the OAuth
+// issuer, and whether OAuth is offered for this request. It is the one
+// gate for every OAuth route and the /mcp challenge. OAuth needs
+// MURMUR_AUTH=required, since /mcp is unavailable otherwise, and an admin
+// key, since approving a login takes it. It also needs an HTTPS or loopback
+// origin: on a plain-HTTP non-loopback origin the clients refuse OAuth.
+func oauthAdvertised(r *http.Request, authMode, adminKey string) (string, bool) {
 	base := requestBaseURL(r)
-	return base, httpsOrLoopback(base)
+	return base, authMode == "required" && adminKey != "" && httpsOrLoopback(base)
 }
 
 // oauthResource is the protected resource the tokens are bound to (RFC 8707).
@@ -101,32 +105,39 @@ func oauthError(w http.ResponseWriter, status int, code, description string) {
 	}{Error: code, Description: description})
 }
 
-// InstallOAuthRoutes adds the discovery documents and client registration.
-func InstallOAuthRoutes(mux *http.ServeMux, pool *pgxpool.Pool) {
-	installOAuthRoutes(mux, pool, &claimLimiter{limit: oauthRegistrationLimit, window: oauthRegistrationWindow, now: time.Now})
+// InstallOAuthRoutes adds the discovery documents, client registration,
+// revocation and the admin grant routes.
+// They answer 404 wherever oauthAdvertised is false.
+func InstallOAuthRoutes(mux *http.ServeMux, pool *pgxpool.Pool, authMode, adminKey string) {
+	installOAuthRoutes(mux, pool, authMode, adminKey, &claimLimiter{limit: oauthRegistrationLimit, window: oauthRegistrationWindow, now: time.Now})
+	InstallOAuthRevocationRoutes(mux, pool, authMode, adminKey)
 }
 
-func installOAuthRoutes(mux *http.ServeMux, pool *pgxpool.Pool, limiter *claimLimiter) {
-	mux.HandleFunc(protectedResourcePath, protectedResourceMetadata)
-	mux.HandleFunc(protectedResourcePath+"/mcp", protectedResourceMetadata)
-	mux.HandleFunc(authorizationServerPath, authorizationServerMetadata)
-	mux.HandleFunc(openIDConfigurationPath, authorizationServerMetadata)
-	mux.HandleFunc("POST "+oauthRegisterPath, registerOAuthClient(pool, limiter))
+func installOAuthRoutes(mux *http.ServeMux, pool *pgxpool.Pool, authMode, adminKey string, limiter *claimLimiter) {
+	resource := protectedResourceMetadata(authMode, adminKey)
+	server := authorizationServerMetadata(authMode, adminKey)
+	mux.HandleFunc(protectedResourcePath, resource)
+	mux.HandleFunc(protectedResourcePath+"/mcp", resource)
+	mux.HandleFunc(authorizationServerPath, server)
+	mux.HandleFunc(openIDConfigurationPath, server)
+	mux.HandleFunc("POST "+oauthRegisterPath, registerOAuthClient(pool, authMode, adminKey, limiter))
 }
 
 // protectedResourceMetadata serves RFC 9728 metadata for /mcp.
-func protectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
-	issuer, ok := oauthIssuer(r)
-	if !ok {
-		http.NotFound(w, r)
-		return
+func protectedResourceMetadata(authMode, adminKey string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		issuer, ok := oauthAdvertised(r, authMode, adminKey)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
+			Resource:               oauthResource(issuer),
+			AuthorizationServers:   []string{issuer},
+			BearerMethodsSupported: []string{"header"},
+			ScopesSupported:        []string{oauthScope},
+		}).ServeHTTP(w, r)
 	}
-	auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
-		Resource:               oauthResource(issuer),
-		AuthorizationServers:   []string{issuer},
-		BearerMethodsSupported: []string{"header"},
-		ScopesSupported:        []string{oauthScope},
-	}).ServeHTTP(w, r)
 }
 
 // authServerMetadata is the SDK's RFC 8414 document with jwks_uri left out
@@ -139,39 +150,41 @@ type authServerMetadata struct {
 
 // authorizationServerMetadata serves RFC 8414 metadata, which is also the
 // /.well-known/openid-configuration alias.
-func authorizationServerMetadata(w http.ResponseWriter, r *http.Request) {
-	issuer, ok := oauthIssuer(r)
-	if !ok {
-		http.NotFound(w, r)
-		return
+func authorizationServerMetadata(authMode, adminKey string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		issuer, ok := oauthAdvertised(r, authMode, adminKey)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		// Discovery documents are public, so allow any origin, as the SDK's
+		// protected resource handler does.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET, OPTIONS")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(authServerMetadata{AuthServerMeta: oauthex.AuthServerMeta{
+			Issuer:                            issuer,
+			AuthorizationEndpoint:             issuer + "/oauth/authorize",
+			TokenEndpoint:                     issuer + "/oauth/token",
+			RegistrationEndpoint:              issuer + oauthRegisterPath,
+			RevocationEndpoint:                issuer + "/oauth/revoke",
+			ResponseTypesSupported:            []string{"code"},
+			GrantTypesSupported:               []string{oauthGrantAuthorizationCode, oauthGrantRefreshToken},
+			CodeChallengeMethodsSupported:     []string{"S256"},
+			TokenEndpointAuthMethodsSupported: []string{"none"},
+			ScopesSupported:                   []string{oauthScope},
+		}})
 	}
-	// Discovery documents are public, so allow any origin, as the SDK's
-	// protected resource handler does.
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET, OPTIONS")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(authServerMetadata{AuthServerMeta: oauthex.AuthServerMeta{
-		Issuer:                            issuer,
-		AuthorizationEndpoint:             issuer + "/oauth/authorize",
-		TokenEndpoint:                     issuer + "/oauth/token",
-		RegistrationEndpoint:              issuer + oauthRegisterPath,
-		RevocationEndpoint:                issuer + "/oauth/revoke",
-		ResponseTypesSupported:            []string{"code"},
-		GrantTypesSupported:               []string{oauthGrantAuthorizationCode, oauthGrantRefreshToken},
-		CodeChallengeMethodsSupported:     []string{"S256"},
-		TokenEndpointAuthMethodsSupported: []string{"none"},
-		ScopesSupported:                   []string{oauthScope},
-	}})
 }
 
 // bearerChallengeWriter adds the RFC 9728 resource_metadata pointer to a
@@ -209,19 +222,19 @@ func (w *bearerChallengeWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// withBearerChallenge wraps w for requests to /mcp on an origin that
-// advertises OAuth. Elsewhere it returns w unchanged.
-func withBearerChallenge(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+// withBearerChallenge wraps w for requests to /mcp when OAuth is
+// advertised. Elsewhere it returns w unchanged.
+func withBearerChallenge(w http.ResponseWriter, r *http.Request, authMode, adminKey string) http.ResponseWriter {
 	if r.URL.Path != "/mcp" {
 		return w
 	}
-	issuer, ok := oauthIssuer(r)
+	issuer, ok := oauthAdvertised(r, authMode, adminKey)
 	if !ok {
 		return w
 	}
 	return &bearerChallengeWriter{
 		ResponseWriter: w,
-		challenge:      `Bearer resource_metadata="` + issuer + protectedResourcePath + `"`,
+		challenge:      `Bearer resource_metadata="` + issuer + protectedResourcePath + `", scope="` + oauthScope + `"`,
 	}
 }
 
@@ -281,6 +294,21 @@ func validRedirectURI(raw string) bool {
 	// browser will be sent to.
 	for i := 0; i < len(raw); i++ {
 		if raw[i] <= ' ' || raw[i] >= 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	// An empty port ("localhost:") or one out of range is not a real
+	// listener address.
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
 			return false
 		}
 	}
@@ -349,10 +377,10 @@ func validateClientMetadata(m *oauthex.ClientRegistrationMetadata) (string, stri
 
 // registerOAuthClient serves RFC 7591 dynamic client registration for
 // public clients. It is unauthenticated, so it is rate limited per source.
-func registerOAuthClient(pool *pgxpool.Pool, limiter *claimLimiter) http.HandlerFunc {
+func registerOAuthClient(pool *pgxpool.Pool, authMode, adminKey string, limiter *claimLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if _, ok := oauthIssuer(r); !ok {
+		if _, ok := oauthAdvertised(r, authMode, adminKey); !ok {
 			http.NotFound(w, r)
 			return
 		}

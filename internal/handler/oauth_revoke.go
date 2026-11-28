@@ -51,11 +51,11 @@ func revokeOAuthGrant(ctx context.Context, tx pgx.Tx, id int64) (bool, error) {
 
 // InstallOAuthRevocationRoutes adds RFC 7009 revocation for clients and the
 // admin routes that list and revoke grants.
-func InstallOAuthRevocationRoutes(mux *http.ServeMux, pool *pgxpool.Pool, adminKey string) {
-	installOAuthRevocationRoutes(mux, pool, adminKey, &claimLimiter{limit: oauthRevokeLimit, window: oauthRevokeWindow, now: time.Now})
+func InstallOAuthRevocationRoutes(mux *http.ServeMux, pool *pgxpool.Pool, authMode, adminKey string) {
+	installOAuthRevocationRoutes(mux, pool, authMode, adminKey, &claimLimiter{limit: oauthRevokeLimit, window: oauthRevokeWindow, now: time.Now})
 }
 
-func installOAuthRevocationRoutes(mux *http.ServeMux, pool *pgxpool.Pool, adminKey string, limiter *claimLimiter) {
+func installOAuthRevocationRoutes(mux *http.ServeMux, pool *pgxpool.Pool, authMode, adminKey string, limiter *claimLimiter) {
 	admin := func(handle func(*pgxpool.Pool, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -75,7 +75,7 @@ func installOAuthRevocationRoutes(mux *http.ServeMux, pool *pgxpool.Pool, adminK
 			handle(pool, w, r)
 		}
 	}
-	mux.HandleFunc("POST "+oauthRevokePath, revokeOAuthToken(pool, limiter))
+	mux.HandleFunc("POST "+oauthRevokePath, revokeOAuthToken(pool, authMode, adminKey, limiter))
 	mux.HandleFunc("GET "+oauthGrantsPath, admin(listOAuthGrants))
 	mux.HandleFunc("DELETE "+oauthGrantsPathByID, admin(deleteOAuthGrant))
 }
@@ -84,10 +84,10 @@ func installOAuthRevocationRoutes(mux *http.ServeMux, pool *pgxpool.Pool, adminK
 // calling client revokes its whole grant. Every other request, including an
 // unknown token or another client's token, gets the same empty 200, so the
 // endpoint is no oracle for which tokens exist.
-func revokeOAuthToken(pool *pgxpool.Pool, limiter *claimLimiter) http.HandlerFunc {
+func revokeOAuthToken(pool *pgxpool.Pool, authMode, adminKey string, limiter *claimLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if _, ok := oauthIssuer(r); !ok {
+		if _, ok := oauthAdvertised(r, authMode, adminKey); !ok {
 			http.NotFound(w, r)
 			return
 		}

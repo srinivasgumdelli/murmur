@@ -69,6 +69,16 @@ func TestRedirectURIRules(t *testing.T) {
 		"https:///cb",
 		"javascript:alert(1)",
 		"https://app.example/" + strings.Repeat("a", maxOAuthRedirectURILen),
+		"http://a@localhost/cb",
+		"http://127.0.0.1.nip.io/cb",
+		"http://[::ffff:127.0.0.1]/cb",
+		"http://localhost.evil.com/cb",
+		"http://localhost:99999/cb",
+		"http://localhost:65536/cb",
+		"http://localhost:0/cb",
+		"http://localhost:/cb",
+		"https://app.example:/cb",
+		"https://app.example:70000/cb",
 	} {
 		if validRedirectURI(bad) {
 			t.Errorf("accepted %q", bad)
@@ -79,18 +89,24 @@ func TestRedirectURIRules(t *testing.T) {
 // oauthTestHandler serves the OAuth routes and /mcp behind the auth
 // middleware, as cmd/murmur does.
 func oauthTestHandler(pool *pgxpool.Pool, authMode, publicURL string, limiter *claimLimiter) http.Handler {
+	return oauthTestHandlerWithAdmin(pool, authMode, oauthTestAdmin, publicURL, limiter)
+}
+
+const oauthTestAdmin = "oauth-test-admin"
+
+func oauthTestHandlerWithAdmin(pool *pgxpool.Pool, authMode, adminKey, publicURL string, limiter *claimLimiter) http.Handler {
 	mux := http.NewServeMux()
 	if limiter == nil {
 		limiter = &claimLimiter{limit: 1000, window: time.Minute, now: time.Now}
 	}
-	installOAuthRoutes(mux, pool, limiter)
+	installOAuthRoutes(mux, pool, authMode, adminKey, limiter)
 	mux.Handle("/mcp", MCP(nil, nil, authMode))
 	mux.Handle("/messages", Messages(pool))
-	return WithPublicURL(publicURL, AuthMiddleware(pool, authMode, "oauth-test-admin", mux))
+	return WithPublicURL(publicURL, AuthMiddleware(pool, authMode, adminKey, mux))
 }
 
 func TestOAuthMetadata(t *testing.T) {
-	for _, mode := range []string{"required", "optional", "off"} {
+	for _, mode := range []string{"required"} {
 		for _, tc := range []struct {
 			host, publicURL, base string
 		}{
@@ -151,13 +167,21 @@ func TestOAuthMetadata(t *testing.T) {
 
 	// A plain-HTTP origin that isn't loopback gets no OAuth at all, even
 	// when the request reached the bus on loopback.
-	for _, tc := range []struct{ host, publicURL string }{
-		{"murmur:4444", ""},
-		{"10.0.0.5:4444", ""},
-		{"host.docker.internal:4444", ""},
-		{"localhost:4444", "http://murmur.example:4444"},
+	// Nor does a bus without MURMUR_AUTH=required or an admin key, where
+	// /mcp or the consent page can't work.
+	for _, tc := range []struct{ mode, admin, host, publicURL string }{
+		{"required", oauthTestAdmin, "murmur:4444", ""},
+		{"required", oauthTestAdmin, "10.0.0.5:4444", ""},
+		{"required", oauthTestAdmin, "host.docker.internal:4444", ""},
+		{"required", oauthTestAdmin, "localhost:4444", "http://murmur.example:4444"},
+		{"optional", oauthTestAdmin, "localhost:4444", ""},
+		{"off", oauthTestAdmin, "localhost:4444", ""},
+		{"", oauthTestAdmin, "localhost:4444", ""},
+		{"optional", oauthTestAdmin, "10.0.0.5:4444", "https://murmur.example"},
+		{"required", "", "localhost:4444", ""},
+		{"required", "", "10.0.0.5:4444", "https://murmur.example"},
 	} {
-		h := oauthTestHandler(nil, "required", tc.publicURL, nil)
+		h := oauthTestHandlerWithAdmin(nil, tc.mode, tc.admin, tc.publicURL, nil)
 		for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
 			"/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -165,7 +189,7 @@ func TestOAuthMetadata(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusNotFound {
-				t.Errorf("%s on %s (public %q) returned %d, want 404", path, tc.host, tc.publicURL, rec.Code)
+				t.Errorf("%+v: %s returned %d, want 404", tc, path, rec.Code)
 			}
 		}
 		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{}`))
@@ -173,7 +197,7 @@ func TestOAuthMetadata(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
-			t.Errorf("register on %s (public %q) returned %d, want 404", tc.host, tc.publicURL, rec.Code)
+			t.Errorf("%+v: register returned %d, want 404", tc, rec.Code)
 		}
 	}
 }
@@ -198,12 +222,12 @@ func TestMCPUnauthorizedPointsAtResourceMetadata(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized || rec.Body.String() != body {
 		t.Fatalf("/mcp returned %d %q", rec.Code, rec.Body)
 	}
-	if got, want := rec.Header().Get("WWW-Authenticate"), `Bearer resource_metadata="http://localhost:4444/.well-known/oauth-protected-resource"`; got != want {
+	if got, want := rec.Header().Get("WWW-Authenticate"), `Bearer resource_metadata="http://localhost:4444/.well-known/oauth-protected-resource", scope="mcp"`; got != want {
 		t.Fatalf("WWW-Authenticate = %q, want %q", got, want)
 	}
 
 	rec = post(oauthTestHandler(nil, "required", "https://murmur.example", nil), "10.0.0.5:4444", "/mcp")
-	if got, want := rec.Header().Get("WWW-Authenticate"), `Bearer resource_metadata="https://murmur.example/.well-known/oauth-protected-resource"`; rec.Code != http.StatusUnauthorized || got != want {
+	if got, want := rec.Header().Get("WWW-Authenticate"), `Bearer resource_metadata="https://murmur.example/.well-known/oauth-protected-resource", scope="mcp"`; rec.Code != http.StatusUnauthorized || got != want {
 		t.Fatalf("/mcp behind MURMUR_PUBLIC_URL returned %d, WWW-Authenticate %q", rec.Code, got)
 	}
 
@@ -211,6 +235,12 @@ func TestMCPUnauthorizedPointsAtResourceMetadata(t *testing.T) {
 	rec = post(oauthTestHandler(nil, "required", "", nil), "murmur:4444", "/mcp")
 	if rec.Code != http.StatusUnauthorized || rec.Body.String() != body || rec.Header().Get("WWW-Authenticate") != "" {
 		t.Fatalf("/mcp on a remote HTTP origin returned %d %q with WWW-Authenticate %q", rec.Code, rec.Body, rec.Header().Get("WWW-Authenticate"))
+	}
+
+	// Without an admin key no login can be approved, so no challenge.
+	rec = post(oauthTestHandlerWithAdmin(nil, "required", "", "", nil), "localhost:4444", "/mcp")
+	if rec.Code != http.StatusUnauthorized || rec.Body.String() != body || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("/mcp without an admin key returned %d %q with WWW-Authenticate %q", rec.Code, rec.Body, rec.Header().Get("WWW-Authenticate"))
 	}
 
 	// Other routes are not OAuth resources.
@@ -242,7 +272,7 @@ func TestOAuthClientRegistration(t *testing.T) {
 		return rec
 	}
 
-	for _, mode := range []string{"required", "optional", "off"} {
+	for _, mode := range []string{"required"} {
 		h := oauthTestHandler(pool, mode, "", nil)
 		rec := register(h, "192.0.2.1", `{"client_name":"  Claude Code (murmur)  ","redirect_uris":["http://localhost:53682/callback"],
 			"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":"mcp"}`)
@@ -296,7 +326,7 @@ func TestOAuthClientRegistration(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer mmr_unknown")
 		rec := httptest.NewRecorder()
 		oauthTestHandler(pool, "required", "", nil).ServeHTTP(rec, req)
-		if got, want := rec.Header().Get("WWW-Authenticate"), `Bearer resource_metadata="http://127.0.0.1:4444/.well-known/oauth-protected-resource"`; rec.Code != http.StatusUnauthorized || got != want {
+		if got, want := rec.Header().Get("WWW-Authenticate"), `Bearer resource_metadata="http://127.0.0.1:4444/.well-known/oauth-protected-resource", scope="mcp"`; rec.Code != http.StatusUnauthorized || got != want {
 			t.Fatalf("/mcp with an unknown key returned %d, WWW-Authenticate %q", rec.Code, got)
 		}
 	})

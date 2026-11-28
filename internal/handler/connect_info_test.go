@@ -18,7 +18,7 @@ func TestConnectInfoReflectsBusState(t *testing.T) {
 			"murmur connect --url http://bus.example:4444 --agent PREFIXNAME", "machine credential", "device approval",
 			"private enrollment listener", "X-Murmur-Key: $MURMUR_KEY", "/mcp",
 			"`send_message`", "`list_agents`", "`get_watch_token`", "`memory_search`", "murmur-watch.sh", "TOKEN_EXPIRED",
-		}, []string{"MURMUR_ADMIN_KEY", "/keys", "memory only"}},
+		}, []string{"MURMUR_ADMIN_KEY", "/keys", "memory only", "mcp add", "codex mcp login", "Alternative: connect with the launcher"}},
 		{"required without enrollment", "required", 0, []string{"Private self-enrollment: off", "murmur connect --url", "ask the operator to issue a key"},
 			[]string{"private enrollment listener", "MURMUR_ADMIN_KEY", "/keys"}},
 		{"optional", "optional", 0, []string{"Keys are optional", "X-Murmur-Key: $MURMUR_KEY", "unavailable on this bus"}, []string{"MURMUR_ADMIN_KEY", "murmur connect --url"}},
@@ -44,6 +44,61 @@ func TestConnectInfoReflectsBusState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConnectInfoOAuthStepOnLoopbackAndHTTPS(t *testing.T) {
+	for _, host := range []string{"localhost:4444", "127.0.0.1:4444", "[::1]:4444"} {
+		req := httptest.NewRequest(http.MethodGet, "/connect", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		ConnectInfo("required", nil)(rec, req)
+		body := rec.Body.String()
+		for _, s := range []string{
+			"## 1. Add the MCP server by URL and log in",
+			"claude mcp add --transport http --scope user murmur http://" + host + "/mcp",
+			"codex mcp add murmur --url http://" + host + "/mcp",
+			"codex mcp login murmur",
+			"Alternative: connect with the launcher",
+			"murmur connect --url http://" + host + " --agent PREFIXNAME",
+		} {
+			if !strings.Contains(body, s) {
+				t.Errorf("%s: missing %q in:\n%s", host, s, body)
+			}
+		}
+		if strings.Contains(body, "MURMUR_ADMIN_KEY") {
+			t.Errorf("%s: mentions the admin key variable", host)
+		}
+	}
+
+	// A public HTTPS URL gets the OAuth step even though the request arrived on a plain host.
+	req := httptest.NewRequest(http.MethodGet, "/connect", nil)
+	req.Host = "bus.internal:4444"
+	rec := httptest.NewRecorder()
+	WithPublicURL("https://murmur.example:4444", ConnectInfo("required", nil)).ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "claude mcp add --transport http --scope user murmur https://murmur.example:4444/mcp") {
+		t.Errorf("no OAuth step for an HTTPS public URL:\n%s", rec.Body.String())
+	}
+
+	// Without MCP auth there is nothing to log in to.
+	req = httptest.NewRequest(http.MethodGet, "/connect", nil)
+	req.Host = "localhost:4444"
+	rec = httptest.NewRecorder()
+	ConnectInfo("off", nil)(rec, req)
+	if strings.Contains(rec.Body.String(), "mcp login") {
+		t.Errorf("OAuth step shown with auth off")
+	}
+}
+
+func TestConnectOAuthOrigin(t *testing.T) {
+	for base, want := range map[string]bool{
+		"http://localhost:4444": true, "http://127.0.0.1:4444": true, "http://[::1]:4444": true,
+		"https://murmur.example": true, "http://bus.example:4444": false, "http://murmur:4444": false,
+		"http://host.docker.internal:4444": false, "http://10.0.0.5:4444": false, "": false,
+	} {
+		if got := httpsOrLoopback(base); got != want {
+			t.Errorf("httpsOrLoopback(%q) = %v, want %v", base, got, want)
+		}
 	}
 }
 

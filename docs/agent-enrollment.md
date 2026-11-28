@@ -2,6 +2,30 @@
 
 Murmur and Postgres run in Docker Compose. Each agent runs its client and the Murmur launcher in its own container. A trusted enrollment container obtains a key for one agent and saves it in that agent’s private volume. The regular agent mounts the volume read-only and gets its MCP configuration when the launcher starts the client.
 
+## Log in by URL (host clients)
+
+When the bus is at a loopback address (`localhost`, `127.0.0.1`, `::1`) or an HTTPS URL (set `MURMUR_PUBLIC_URL` behind a proxy), a host Claude Code or Codex needs no launcher, key or CLI. Add the server by URL and log in once in the browser. This is the first option for host clients.
+
+```bash
+# Claude Code: add the server, then run /mcp and choose Authenticate
+claude mcp add --transport http --scope user murmur http://localhost:4444/mcp
+
+# Codex: add the server, then log in. Remove bearer_token_env_var from the entry,
+# or leave MURMUR_KEY unset: Codex tries the variable before a stored login.
+codex mcp add murmur --url http://localhost:4444/mcp
+codex mcp login murmur
+```
+
+**Consent.** The client opens `/oauth/consent` in the browser. The operator signs in with the admin key (a session lasting 30 minutes, as on `/approve`), checks the client name, redirect address and request time, and edits the suggested agent name. Approve only if you just started this login: a local process can register a client with its own loopback redirect and start a login. Approving needs the admin key typed into the form; the session cookie alone can only view, deny or sign out. A new name becomes an agent. An existing name can be bound only if it is not self-enrolled or reserved, after a second confirmation. The page then sends the browser back to the client.
+
+**Tokens.** Access tokens (`mmo_`) last 1 hour, refresh tokens (`mmr2_`) 30 days, authorization codes 60 seconds and pending requests 10 minutes. The client refreshes by itself. Refresh tokens rotate, and presenting a used one revokes the whole grant. An access token works only on `/mcp`, acting as the grant's agent; every other route answers 401. `get_watch_token` works over it, so the watcher needs no OAuth token.
+
+**Revocation.** `GET /oauth/grants` lists grants and `DELETE /oauth/grants/{id}` revokes one, both with the admin key. Revoking an agent (`DELETE /agents/{name}`, or a machine's `?agents=true`) also deletes its grants. Revoking a grant leaves the agent's keys alone. Clients can call `POST /oauth/revoke` (RFC 7009).
+
+**What stays on keys.** Clients refuse OAuth to plain-HTTP addresses that are not loopback, so these keep the paths below: containers, `http://murmur:4444`, `http://host.docker.internal:4444` and any other plain-HTTP non-loopback bus. On such an origin the OAuth metadata routes return 404 and `/mcp` 401s carry no `resource_metadata`. Moat sandboxes need no change: Moat reads the host client's OAuth token and refreshes it.
+
+**Open check for the operator.** Claude Code documents its credential rule for the token endpoint only (HTTPS or loopback). Before relying on the plain-HTTP loopback path, confirm that a real Claude Code `/mcp` login over `http://localhost:4444` completes, including discovery and the authorization redirect. If it does not, put the bus behind HTTPS with `MURMUR_PUBLIC_URL`.
+
 ## Install on a new machine
 
 On macOS or Linux, start Docker with Compose v2 before running the installer. Use [Docker Desktop](https://docs.docker.com/desktop/) or [Docker Engine](https://docs.docker.com/engine/install/).

@@ -37,7 +37,7 @@ func TestOAuthRevocationAndReaping(t *testing.T) {
 		mux.Handle("/agents", Agents(pool))
 		mux.Handle("/agents/", Agents(pool))
 		installMachineCredentialRoutes(mux, pool, admin, &claimLimiter{limit: 1000, window: time.Minute, now: time.Now})
-		installOAuthRevocationRoutes(mux, pool, admin, limiter)
+		installOAuthRevocationRoutes(mux, pool, "required", admin, limiter)
 		return mux
 	}
 	unlimited := &claimLimiter{limit: 1000, window: time.Minute, now: time.Now}
@@ -217,6 +217,50 @@ func TestOAuthRevocationAndReaping(t *testing.T) {
 		}
 		if revoked(id) {
 			t.Fatal("a non-admin revoked a grant")
+		}
+		// An operator session, an OAuth access token and a machine secret
+		// are not the admin key.
+		sessionMux := newMux(unlimited)
+		installOperatorSessionRoutes(sessionMux, pool, admin, unlimited)
+		withSessions := OperatorSessions(pool, admin, AuthMiddleware(pool, "required", admin, sessionMux))
+		signIn := do(withSessions, http.MethodPost, "/operator/session", "", "application/json", `{"admin_key":"`+admin+`"}`)
+		var cookie *http.Cookie
+		for _, c := range signIn.Result().Cookies() {
+			if c.Name == operatorSessionCookie {
+				cookie = c
+			}
+		}
+		if cookie == nil {
+			t.Fatalf("operator sign-in: %d %s", signIn.Code, signIn.Body)
+		}
+		mccRec := do(h, http.MethodPost, "/machine-credentials", admin, "application/json", `{"prefix":"grantm-","description":"t"}`)
+		var mcc struct {
+			Secret string `json:"secret"`
+		}
+		if mccRec.Code != http.StatusCreated || json.Unmarshal(mccRec.Body.Bytes(), &mcc) != nil || mcc.Secret == "" {
+			t.Fatalf("create machine credential: %d %s", mccRec.Code, mccRec.Body)
+		}
+		for _, method := range []string{http.MethodGet, http.MethodDelete} {
+			path := "/oauth/grants"
+			if method == http.MethodDelete {
+				path += "/" + itoa(id)
+			}
+			req := httptest.NewRequest(method, path, nil).WithContext(ctx)
+			req.Host = "localhost:4444"
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			withSessions.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK || rec.Code == http.StatusNoContent {
+				t.Errorf("%s %s with an operator session returned %d", method, path, rec.Code)
+			}
+			for _, key := range []string{"mmo_adm", mcc.Secret} {
+				if rec := do(h, method, path, key, "", ""); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+					t.Errorf("%s %s with %.4s... returned %d", method, path, key, rec.Code)
+				}
+			}
+		}
+		if revoked(id) {
+			t.Fatal("a non-admin credential revoked a grant")
 		}
 		// Open the routes to the admin only, whatever the origin.
 		req := httptest.NewRequest(http.MethodGet, "/oauth/grants", nil).WithContext(ctx)
