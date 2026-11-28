@@ -12,9 +12,11 @@ import (
 	"github.com/srinivasgumdelli/murmur/internal/model"
 )
 
-// The messaging tools act as the agent that owns the caller's key. None of
-// them takes a sender or agent name, and the input schemas refuse unknown
-// arguments, so a sender or name argument is rejected.
+// The messaging tools act as the agent that owns the caller's key, or, for
+// an OAuth login, as the agent of the caller's MCP session. None of them
+// takes a sender or agent name, and the input schemas refuse unknown
+// arguments, so a sender argument is rejected. Only register takes a name,
+// and only an OAuth login may use it.
 
 type sendMessageInput struct {
 	Message  string         `json:"message" jsonschema:"Message text"`
@@ -42,6 +44,7 @@ type listAgentsOutput struct {
 }
 
 type registerInput struct {
+	Name         *string  `json:"name,omitempty" jsonschema:"OAuth logins only: act as your login's prefix plus this name instead of the default from your workspace root. An empty name selects the agent of a login approved before prefixes"`
 	Role         string   `json:"role" jsonschema:"Your role, such as coding-agent or reviewer"`
 	Description  *string  `json:"description,omitempty" jsonschema:"What you are working on, shown in the join message"`
 	Capabilities []string `json:"capabilities,omitempty"`
@@ -53,13 +56,13 @@ var errNoAgentKey = errors.New("messaging tools need an agent key")
 // Tool outputs are typed any: model.Message carries json.RawMessage metadata,
 // which an inferred output schema would describe as a byte array. The results
 // are encoded exactly as the REST routes encode them.
-func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
+func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool, ids *sessionIdentities) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "send_message",
 		Description: "Send a message as yourself, either to an agent or @group with to, or to a channel with channel. " +
 			"Returns the stored message and your inbox of undelivered messages.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input sendMessageInput) (*mcp.CallToolResult, any, error) {
-		agent, err := messagingAgent(ctx)
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input sendMessageInput) (*mcp.CallToolResult, any, error) {
+		ctx, agent, err := ids.messagingAgent(ctx, call)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -87,8 +90,8 @@ func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
 		Name: "check_inbox",
 		Description: "Return your undelivered messages, sent to you or your groups, and mark them delivered. " +
 			"Returns immediately.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input checkInboxInput) (*mcp.CallToolResult, any, error) {
-		agent, err := messagingAgent(ctx)
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input checkInboxInput) (*mcp.CallToolResult, any, error) {
+		ctx, agent, err := ids.messagingAgent(ctx, call)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -107,8 +110,8 @@ func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ack_message",
 		Description: "Acknowledge a broadcast or a message sent to you or your groups.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input ackMessageInput) (*mcp.CallToolResult, any, error) {
-		agent, err := messagingAgent(ctx)
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input ackMessageInput) (*mcp.CallToolResult, any, error) {
+		ctx, agent, err := ids.messagingAgent(ctx, call)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -119,9 +122,12 @@ func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
 		Name:        "list_agents",
 		Description: "List agents with their role, groups and status, most recently seen first.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input listAgentsInput) (*mcp.CallToolResult, any, error) {
-		if _, err := messagingAgent(ctx); err != nil {
-			return nil, nil, err
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input listAgentsInput) (*mcp.CallToolResult, any, error) {
+		// An OAuth login needs no agent of its own to list agents.
+		if p := ids.login(call); p.oauthGrant == 0 {
+			if _, err := messagingAgent(p); err != nil {
+				return nil, nil, err
+			}
 		}
 		agents, err := agentRoster(ctx, pool, false, strings.TrimPrefix(input.Group, "@"))
 		if err != nil {
@@ -133,25 +139,39 @@ func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
 		Name: "get_watch_token",
 		Description: "Return a token for a background watcher, with your agent name and the poll URL. " +
 			"The token only long-polls and acks your own messages, and expires after 12 hours.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-		if _, err := messagingAgent(ctx); err != nil {
+	}, func(ctx context.Context, call *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		ctx, _, err := ids.messagingAgent(ctx, call)
+		if err != nil {
 			return nil, nil, err
 		}
 		out, err := issueWatchToken(ctx, pool, principalFromContext(ctx))
 		return messagingResult(out, err)
 	})
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "register",
-		Description: "Set your own role, description, capabilities and groups, and announce that you joined.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input registerInput) (*mcp.CallToolResult, any, error) {
-		if _, err := messagingAgent(ctx); err != nil {
-			return nil, nil, err
+		Name: "register",
+		Description: "Set your own role, description, capabilities and groups, and announce that you joined. " +
+			"With an OAuth login, this also picks the agent your session acts as: your login's prefix plus name, " +
+			"or the default from your workspace root when name is omitted.",
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input registerInput) (*mcp.CallToolResult, any, error) {
+		p := toolPrincipal(call)
+		if p.oauthGrant == 0 {
+			if _, err := messagingAgent(p); err != nil {
+				return nil, nil, err
+			}
+			if input.Name != nil {
+				return nil, nil, errors.New("name is only for OAuth logins; an agent key always acts as its own agent")
+			}
 		}
 		if input.Role == "" {
 			return nil, nil, errors.New("role is required")
 		}
-		p := principalFromContext(ctx)
-		a, err := registerProfile(ctx, pool, p, registerAgentRequest{
+		if p.oauthGrant != 0 {
+			var err error
+			if p, err = ids.register(ctx, call, input.Name); err != nil {
+				return nil, nil, err
+			}
+		}
+		a, err := registerProfile(withPrincipal(ctx, p), pool, p, registerAgentRequest{
 			Name: p.agent, Role: input.Role, Description: input.Description,
 			Capabilities: input.Capabilities, Groups: input.Groups,
 		})
@@ -161,11 +181,25 @@ func addMessagingTools(server *mcp.Server, pool *pgxpool.Pool) {
 
 // messagingAgent returns the agent that owns the caller's key. The admin key
 // has no agent identity, so it cannot use the messaging tools.
-func messagingAgent(ctx context.Context) (string, error) {
-	if agent := principalFromContext(ctx).agent; agent != "" {
-		return agent, nil
+func messagingAgent(p principal) (string, error) {
+	if p.agent != "" {
+		return p.agent, nil
 	}
 	return "", errNoAgentKey
+}
+
+// messagingAgent resolves the agent a tool call acts as and returns ctx
+// carrying it.
+func (s *sessionIdentities) messagingAgent(ctx context.Context, call *mcp.CallToolRequest) (context.Context, string, error) {
+	p, err := s.actor(ctx, call)
+	if err != nil {
+		return ctx, "", err
+	}
+	agent, err := messagingAgent(p)
+	if err != nil {
+		return ctx, "", err
+	}
+	return withPrincipal(ctx, p), agent, nil
 }
 
 func messagingResult(out any, err error) (*mcp.CallToolResult, any, error) {

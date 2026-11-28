@@ -825,7 +825,7 @@ func issueOAuthTokens(ctx context.Context, tx pgx.Tx, grantID int64) (oauthToken
 }
 
 // authenticateOAuthToken resolves key as an OAuth access token, which acts
-// as its grant's agent on /mcp only. It returns ok=false when key is not a
+// on /mcp only, as the agents of its grant's sessions. It returns ok=false when key is not a
 // known access token, so the caller treats it as an unknown key. When it
 // is one, it either writes the refusal and returns handled=true, or returns
 // the principal.
@@ -834,15 +834,15 @@ func authenticateOAuthToken(w http.ResponseWriter, r *http.Request, pool keyLook
 		return principal{}, false, false
 	}
 	tokenHash := hashKey(key)
-	var agent string
+	var legacy, prefix string
 	var grantID int64
-	var lead, expired, revoked, stale bool
+	var expired, revoked, stale bool
 	err := pool.QueryRow(r.Context(),
-		`SELECT g.agent, g.id, COALESCE(a.memory_lead AND a.role = 'lead', false), t.expires_at <= now(),
+		`SELECT COALESCE(g.agent, ''), COALESCE(g.prefix, g.agent || '-'), g.id, t.expires_at <= now(),
 			g.revoked_at IS NOT NULL, g.last_used_at IS NULL OR g.last_used_at <= now() - interval '1 minute'
-		 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id LEFT JOIN agents a ON a.name = g.agent
+		 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id
 		 WHERE t.token_hash = $1 AND t.kind = 'access'`, tokenHash,
-	).Scan(&agent, &grantID, &lead, &expired, &revoked, &stale)
+	).Scan(&legacy, &prefix, &grantID, &expired, &revoked, &stale)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return principal{}, false, false
 	}
@@ -872,5 +872,7 @@ func authenticateOAuthToken(w http.ResponseWriter, r *http.Request, pool keyLook
 			log.Printf("auth: record oauth grant use: %v", err)
 		}
 	}
-	return principal{agent: agent, lead: lead, oauthTokenHash: tokenHash}, true, false
+	// The principal names no agent: each MCP session resolves its own
+	// under the grant's prefix (see sessionIdentities).
+	return principal{oauthTokenHash: tokenHash, oauthGrant: grantID, oauthPrefix: prefix, oauthLegacy: legacy}, true, false
 }

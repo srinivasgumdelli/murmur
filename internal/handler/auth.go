@@ -175,8 +175,19 @@ type principal struct {
 	// token. Such a principal reaches only the poll and ack routes.
 	watchTokenHash string
 	// oauthTokenHash is set instead of keyHash when the request used an
-	// OAuth access token. Such a principal reaches only /mcp.
+	// OAuth access token. Such a principal reaches only /mcp, where agent
+	// is empty and each MCP session acts as its own agent: a name under
+	// oauthPrefix, or oauthLegacy, the agent a grant made before prefixes
+	// was bound to.
 	oauthTokenHash string
+	oauthGrant     int64
+	oauthPrefix    string
+	oauthLegacy    string
+}
+
+// authenticated reports whether p is an agent, the admin or an OAuth login.
+func (p principal) authenticated() bool {
+	return p.agent != "" || p.admin || p.oauthGrant != 0
 }
 
 var errKeyRevoked = errors.New("agent key was revoked")
@@ -366,7 +377,7 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 			}
 		}
 
-		if p.agent == "" && !p.admin {
+		if !p.authenticated() {
 			if authMode != "optional" || identityRoute {
 				http.Error(w, "unauthorized: valid Murmur key required; GET /connect for setup instructions", http.StatusUnauthorized)
 				return

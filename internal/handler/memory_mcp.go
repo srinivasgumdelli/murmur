@@ -38,11 +38,13 @@ func MemoryMCP(svc *memory.Service, authMode string) http.Handler {
 	return MCP(nil, svc, authMode)
 }
 
-func addMemoryTools(server *mcp.Server, svc *memory.Service) {
+func addMemoryTools(server *mcp.Server, svc *memory.Service, ids *sessionIdentities) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_search", Description: "Search Murmur memories. Results show current entries by default. Reported entries are unverified claims.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input memorySearchInput) (*mcp.CallToolResult, memory.Result, error) {
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input memorySearchInput) (*mcp.CallToolResult, memory.Result, error) {
+		// Searching needs a login, not an agent of the session's own.
+		ctx = withPrincipal(ctx, ids.login(call))
 		var since time.Time
 		if input.Since != "" {
 			var err error
@@ -60,14 +62,24 @@ func addMemoryTools(server *mcp.Server, svc *memory.Service) {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_put", Description: "Save a report in a workspace or task scope. Provide the scope and body. If there is nothing to record, use kind none and omit the key and body.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input memory.PutRequest) (*mcp.CallToolResult, memory.Memory, error) {
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input memory.PutRequest) (*mcp.CallToolResult, memory.Memory, error) {
+		p, err := ids.actor(ctx, call)
+		if err != nil {
+			return nil, memory.Memory{}, err
+		}
+		ctx = withPrincipal(ctx, p)
 		result, err := svc.Put(ctx, memoryActorFromContext(ctx), input)
 		return nil, result, memoryToolError(err)
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_expire", Description: "Expire a memory entry you are authorized to remove.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input memoryExpireInput) (*mcp.CallToolResult, memoryExpireOutput, error) {
-		err := svc.Expire(ctx, memoryActorFromContext(ctx), input.ID)
+	}, func(ctx context.Context, call *mcp.CallToolRequest, input memoryExpireInput) (*mcp.CallToolResult, memoryExpireOutput, error) {
+		p, err := ids.actor(ctx, call)
+		if err != nil {
+			return nil, memoryExpireOutput{}, err
+		}
+		ctx = withPrincipal(ctx, p)
+		err = svc.Expire(ctx, memoryActorFromContext(ctx), input.ID)
 		return nil, memoryExpireOutput{ID: input.ID}, memoryToolError(err)
 	})
 }

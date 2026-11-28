@@ -212,6 +212,16 @@ CREATE TABLE IF NOT EXISTS oauth_requests (
     code_used_at    TIMESTAMPTZ,
     grant_id        BIGINT REFERENCES oauth_grants(id) ON DELETE CASCADE
 );
+-- Session identity: a grant authorizes a name prefix, and each MCP session
+-- acts as its own agent under it. A grant made before prefixes keeps its
+-- agent, which stays reachable as the exact legacy name, and gets
+-- "<agent>-" as its prefix. New grants carry only a prefix.
+ALTER TABLE oauth_grants ADD COLUMN IF NOT EXISTS prefix TEXT;
+ALTER TABLE oauth_grants ALTER COLUMN agent DROP NOT NULL;
+UPDATE oauth_grants SET prefix = agent || '-' WHERE prefix IS NULL AND agent IS NOT NULL;
+-- Records which grant created an agent for one of its sessions.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS oauth_grant BIGINT REFERENCES oauth_grants(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_agents_oauth_grant ON agents (oauth_grant);
 `
 
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {

@@ -455,6 +455,7 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "oauth-test", Version: "1"}, nil)
+	client.AddRoots(&mcp.Root{URI: "file:///Users/sri/Repos/nimbus"})
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: b.server.URL + "/mcp", OAuthHandler: handler}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -479,14 +480,15 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 	}
 	watch, _ := json.Marshal(result.StructuredContent)
 	var w watchTokenOutput
-	if err := json.Unmarshal(watch, &w); err != nil || w.Agent != "go-sdk-test" || !strings.HasPrefix(w.Token, watchTokenPrefix) {
+	// The session acts as the login's prefix plus its root's basename.
+	if err := json.Unmarshal(watch, &w); err != nil || w.Agent != "go-sdk-test-nimbus" || !strings.HasPrefix(w.Token, watchTokenPrefix) {
 		t.Fatalf("watch token %s", watch)
 	}
 	// The watch token works as it does for an agent key.
-	b.expect(oauthCall{method: http.MethodGet, path: "/messages/poll?agent=go-sdk-test&timeout=1", key: w.Token}, http.StatusOK)
+	b.expect(oauthCall{method: http.MethodGet, path: "/messages/poll?agent=go-sdk-test-nimbus&timeout=1", key: w.Token}, http.StatusOK)
 
 	var self bool
-	if err := b.pool.QueryRow(ctx, `SELECT self_enrolled FROM agents WHERE name = 'go-sdk-test'`).Scan(&self); err != nil || self {
+	if err := b.pool.QueryRow(ctx, `SELECT self_enrolled FROM agents WHERE name = 'go-sdk-test-nimbus'`).Scan(&self); err != nil || self {
 		t.Fatalf("agent self_enrolled = %v, %v; want an operator-made agent", self, err)
 	}
 
@@ -805,10 +807,8 @@ func TestOAuthConsent(t *testing.T) {
 		// The request is still pending, and the confirmed bind works.
 		code := b.approve(id, "alice", true)
 		tokens := b.expectTokens(b.codeForm(clientID, redirect, code))
-		_, body := b.expect(oauthCall{method: http.MethodPost, path: "/mcp", key: tokens.access,
-			body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_watch_token","arguments":{}}}`}, http.StatusOK)
-		if !strings.Contains(body, `\"agent\":\"alice\"`) && !strings.Contains(body, `"agent":"alice"`) {
-			t.Fatalf("bound token acts as someone else: %s", body)
+		if got := b.legacyAgent(tokens.access); got != "alice" {
+			t.Fatalf("bound token acts as %s", got)
 		}
 		// Binding kept alice's key and her operator-made status.
 		var keys int
@@ -824,6 +824,38 @@ func TestOAuthConsent(t *testing.T) {
 		b.decide("approve", map[string]any{"request": id, "agent": "too-late"}, http.StatusConflict)
 		b.decide("deny", map[string]any{"request": id}, http.StatusConflict)
 	})
+}
+
+// legacyAgent connects with token, selects the grant's legacy agent with
+// register name "", and returns the agent the session then acts as.
+func (b *oauthLoginBus) legacyAgent(token string) string {
+	b.t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "legacy", Version: "1"}, nil)
+	session, err := client.Connect(b.ctx, &mcp.StreamableClientTransport{
+		Endpoint: b.server.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{key: token}},
+	}, nil)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer session.Close()
+	for _, call := range []*mcp.CallToolParams{
+		{Name: "register", Arguments: map[string]any{"role": "coding-agent", "name": ""}},
+		{Name: "get_watch_token"},
+	} {
+		result, err := session.CallTool(b.ctx, call)
+		if err != nil || result.IsError {
+			b.t.Fatalf("%s: %+v %v", call.Name, result, err)
+		}
+		if call.Name == "get_watch_token" {
+			out, _ := json.Marshal(result.StructuredContent)
+			var w watchTokenOutput
+			if err := json.Unmarshal(out, &w); err != nil {
+				b.t.Fatal(err)
+			}
+			return w.Agent
+		}
+	}
+	return ""
 }
 
 func (b *oauthLoginBus) enrollKey(agent string) string {
