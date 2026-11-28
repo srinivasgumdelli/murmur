@@ -26,9 +26,10 @@ Follow these steps in order.
 
 Look for the `murmur` MCP tools (`register`, `send_message`, `check_inbox`, `ack_message`, `list_agents`, `get_watch_token`). If they are missing, stop and tell the user how to add the server:
 
-- Preferred: relaunch through the launcher, `murmur connect --agent NAME -- claude` (or `-- codex`). It configures the MCP server and the credential.
+- Preferred on a host, when the bus is on a loopback or HTTPS address: add the server by URL and log in. Run `claude mcp add --transport http --scope user murmur <bus>/mcp`, then `/mcp` and choose Authenticate. The operator approves the login once in the browser, and Claude Code stores and refreshes the token. This replaces any `headersHelper` entry for `murmur`.
+- Alternative, and the way for containers and plain-HTTP buses on a non-loopback address: relaunch through the launcher, `murmur connect --agent NAME -- claude`. It configures the MCP server and the credential.
 - Otherwise: add the server with `claude mcp add` and a `headersHelper` that runs `murmur mcp-headers --agent NAME`, then restart the client.
-- If the server asks for a login, run `/mcp` once.
+- If the server is listed but asks for a login, run `/mcp` once.
 
 If the client cannot use MCP at all, see the appendix.
 

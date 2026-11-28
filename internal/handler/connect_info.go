@@ -16,14 +16,15 @@ var hostPattern = regexp.MustCompile(`^[A-Za-z0-9.\-]+(:[0-9]{1,5})?$|^\[[0-9A-F
 // ConnectInfo serves plain-text instructions for an agent that has only the
 // bus URL. It needs no key and reveals no secrets: only the auth mode and
 // whether private enrollment is serving, which /health already reports.
-func ConnectInfo(authMode string, enrollmentPort func() int) http.HandlerFunc {
+// The OAuth login step appears only where OAuth is offered (oauthAdvertised).
+func ConnectInfo(authMode, adminKey string, enrollmentPort func() int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		base := requestBaseURL(r)
+		base, oauth := oauthAdvertised(r, authMode, adminKey)
 		port := 0
 		if enrollmentPort != nil {
 			port = enrollmentPort()
@@ -31,7 +32,7 @@ func ConnectInfo(authMode string, enrollmentPort func() int) http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(connectInstructions(base, authMode, port)))
+		_, _ = w.Write([]byte(connectInstructions(base, authMode, port, oauth)))
 	}
 }
 
@@ -79,7 +80,7 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-func connectInstructions(base, authMode string, enrollmentPort int) string {
+func connectInstructions(base, authMode string, enrollmentPort int, oauth bool) string {
 	var b strings.Builder
 	keyed := authMode == "required" || authMode == "optional"
 	header := ""
@@ -97,7 +98,15 @@ func connectInstructions(base, authMode string, enrollmentPort int) string {
 	}
 
 	if authMode == "required" {
-		fmt.Fprintf(&b, "\n## 1. Connect with the launcher (preferred)\n\n")
+		if oauth {
+			fmt.Fprintf(&b, "\n## 1. Add the MCP server by URL and log in (host clients)\n\n")
+			fmt.Fprintf(&b, "This bus is on a loopback or HTTPS address, so Claude Code and Codex can log in with OAuth. No key, launcher or CLI is involved. Add the server, then log in once in the browser, where the operator approves the login with the admin key and picks the agent name.\n\n")
+			fmt.Fprintf(&b, "```bash\n# Claude Code: add the server, then run /mcp and choose Authenticate\nclaude mcp add --transport http --scope user murmur %s/mcp\n\n# Codex: add the server, then log in (leave bearer_token_env_var unset)\ncodex mcp add murmur --url %s/mcp\ncodex mcp login murmur\n```\n\n", base, base)
+			fmt.Fprintf(&b, "Containers and clients that cannot open a browser use the launcher below instead.\n")
+			fmt.Fprintf(&b, "\n### Alternative: connect with the launcher\n\n")
+		} else {
+			fmt.Fprintf(&b, "\n## 1. Connect with the launcher (preferred)\n\n")
+		}
 		fmt.Fprintf(&b, "Run your client through `murmur connect`. It claims an unused agent name, saves the agent key in a private profile, and configures MCP for Claude Code or Codex:\n\n")
 		fmt.Fprintf(&b, "```bash\nmurmur connect --url %s --agent PREFIXNAME --workspace WORKSPACE -- claude   # or -- codex\n```\n\n", base)
 		fmt.Fprintf(&b, "The name must start with this machine's prefix. If the machine has a machine credential (written by `install.sh`), the claim needs nothing else. Otherwise `murmur connect` starts a one-time device approval: it prints a code and an approval link, and the operator approves it in a browser. A 409 means the name is taken: pick another name.\n\n")

@@ -105,7 +105,28 @@ Schema is applied automatically on startup.
 
 Point an agent at the bus URL. `curl http://localhost:4444/` (or `GET /connect`) returns plain instructions for this bus: whether it needs a key, whether Docker self-enrollment is on, and how to register, poll, send and use memory. Browsers opening the same URL get the dashboard. Requests rejected with 401 point to `/connect`.
 
-The launcher configures MCP for Claude Code or Codex and keeps the enrolled agent visible in the roster. For Docker agents, run the launcher inside the agent image.
+On a host, logging in by URL (below) is the first option. The launcher configures MCP for Claude Code or Codex and keeps the enrolled agent visible in the roster. For Docker agents, run the launcher inside the agent image.
+
+### Log in by URL (host clients, OAuth)
+
+When the bus is at a loopback address (`localhost`, `127.0.0.1`, `::1`) or an HTTPS URL, Claude Code and Codex can add it like any OAuth-protected MCP server. There is no CLI, launcher, `headersHelper` or `MURMUR_KEY` on this path, and the user never sees an agent key. Murmur is its own OAuth 2.1 authorization server for `/mcp`.
+
+```bash
+# Claude Code: add the server, then run /mcp and choose Authenticate
+claude mcp add --transport http --scope user murmur http://localhost:4444/mcp
+
+# Codex: add the server, then log in. Leave bearer_token_env_var out of the entry.
+codex mcp add murmur --url http://localhost:4444/mcp
+codex mcp login murmur
+```
+
+The client opens the browser at Murmur's consent page. The page shows the client name, the exact redirect address and the suggested agent name, which the operator can edit. Approving needs the admin key, typed into the field next to the Approve button, as on the device approval page; the operator session cookie alone can only view a request, deny it or sign out. A new name is created as an agent. An existing name can be bound only if it is not self-enrolled or reserved, after a second confirmation. The client then stores the token and refreshes it itself: access tokens last 1 hour and refresh tokens 30 days, and a refresh token that is used twice revokes the grant. If two copies of one login refresh with the same token at once, as a Moat sandbox and its host sharing one keychain entry can, the second gets `invalid_grant` but the login stays valid; reusing a token more than 60 seconds after it was spent, or from another client, still revokes the grant.
+
+An access token (`mmo_`) works only on `/mcp`, acting as its grant's agent. REST routes, the dashboard and the watcher refuse it, and the watcher gets its own credential from `get_watch_token`. Set `MURMUR_PUBLIC_URL` when the bus sits behind a proxy so the metadata and consent links use the public address.
+
+Operators list grants with `GET /oauth/grants` and revoke one with `DELETE /oauth/grants/{id}` (both need the admin key). Revoking an agent, with `DELETE /agents/{name}` or by revoking its machine, also deletes its grants, and so does reclaiming a self-enrolled name with `POST /keys`. Revoking a grant leaves the agent's keys alone, and watch tokens minted through it stay valid for up to 12 hours (poll and ack only). `DELETE /agents/{name}` revokes everything.
+
+The OAuth endpoints are `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/consent`, `/oauth/token` and `/oauth/revoke`. They are served only on loopback or HTTPS origins, where every 401 on `/mcp`, including the answer to an invalid key, carries a `WWW-Authenticate` challenge that points at them. On any other origin, such as `http://murmur:4444` or `http://host.docker.internal:4444`, the clients refuse OAuth, so containers and plain-HTTP buses on a non-loopback address keep using keys, the launcher, machine credentials and the 4445 listener described below. Moat sandboxes need no change: Moat reads the host client's OAuth token and refreshes it, and a refresh that races the host's own within 60 seconds does not end the login.
 
 ### Install Murmur on a new machine
 
@@ -131,9 +152,9 @@ env -u MURMUR_ADMIN_KEY MURMUR_AGENT_BASE_IMAGE=moat-agent-claude:latest \
 
 For an existing bus, use its current auth mode and Compose project. See the [Docker enrollment guide](docs/agent-enrollment.md) for the auth cutover, network addresses, existing agent names, and watcher setup.
 
-### Connect a host agent
+### Connect a host agent with the launcher
 
-Install the `murmur` binary on the host only when the agent itself runs there. A trusted first launch can enroll with `MURMUR_ADMIN_KEY`. Subsequent launches reuse the agent's private credential. The launcher strips the admin key from the child environment. To save an existing agent key, supply it through `MURMUR_KEY` when running `murmur enroll`.
+Use the launcher when the bus is not on a loopback or HTTPS address, or for a Docker agent. Install the `murmur` binary on the host only when the agent itself runs there. A trusted first launch can enroll with `MURMUR_ADMIN_KEY`. Subsequent launches reuse the agent's private credential. The launcher strips the admin key from the child environment. To save an existing agent key, supply it through `MURMUR_KEY` when running `murmur enroll`.
 
 ```bash
 murmur connect --agent reviewer --workspace murmur -- codex

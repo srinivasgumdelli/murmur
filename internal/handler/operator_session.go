@@ -26,8 +26,9 @@ import (
 //
 // Browsers do not separate cookies by port, so any other server the operator
 // opens on the same host receives this cookie. The session is therefore
-// scoped to device approval: it authenticates only the routes in
-// operatorSessionRoute, and every admin route takes only the admin key.
+// scoped to device approval and OAuth consent: it authenticates only the
+// routes in operatorSessionRoute, and every admin route takes only the
+// admin key.
 const (
 	operatorSessionCookie = "murmur_session"
 	// The CSRF token is rendered into the signed-in approval page, never set
@@ -53,9 +54,9 @@ type operatorSession struct {
 // r. Every other route ignores the cookie.
 func operatorSessionRoute(r *http.Request) bool {
 	switch r.URL.Path {
-	case "/approve":
+	case "/approve", oauthConsentPath:
 		return r.Method == http.MethodGet || r.Method == http.MethodHead
-	case "/device/approve", "/device/deny":
+	case "/device/approve", "/device/deny", oauthConsentApprovePath, oauthConsentDenyPath:
 		return r.Method == http.MethodPost
 	case "/operator/session":
 		return r.Method == http.MethodDelete
@@ -180,7 +181,7 @@ func createOperatorSession(pool *pgxpool.Pool, adminKey string, limiter *claimLi
 		}
 		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
-		var provided, code string
+		var provided, code, request string
 		form := false
 		switch mediaType {
 		case "application/json":
@@ -202,21 +203,28 @@ func createOperatorSession(pool *pgxpool.Pool, adminKey string, limiter *claimLi
 			form = true
 			provided = r.PostForm.Get("admin_key")
 			code, _ = normalizeUserCode(r.PostForm.Get("code"))
+			if id := r.PostForm.Get("request"); validOAuthRequestID(id) {
+				request = id
+			}
 		default:
 			http.Error(w, "expected application/json or a form", http.StatusUnsupportedMediaType)
 			return
 		}
-		// The approval page only ever links to itself, so the redirect
-		// target is fixed and carries nothing but a validated code.
+		// The sign-in forms are on the approval and consent pages, so the
+		// redirect target is one of those, carrying only a validated code
+		// or request ID.
 		back := func(failed bool) {
 			q := url.Values{}
-			if code != "" {
+			target := "/approve"
+			if request != "" {
+				target = oauthConsentPath
+				q.Set("request", request)
+			} else if code != "" {
 				q.Set("code", code)
 			}
 			if failed {
 				q.Set("signin", "failed")
 			}
-			target := "/approve"
 			if len(q) > 0 {
 				target += "?" + q.Encode()
 			}

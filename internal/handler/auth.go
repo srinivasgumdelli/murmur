@@ -140,6 +140,9 @@ func issueKey(ctx context.Context, pool *pgxpool.Pool, req createKeyRequest, key
 			if _, err := tx.Exec(ctx, `DELETE FROM watch_tokens WHERE agent = $1`, req.Agent); err != nil {
 				return err
 			}
+			if err := revokeOAuthGrantsForAgent(ctx, tx, req.Agent); err != nil {
+				return err
+			}
 			// The name now belongs to the operator, so revoking the machine
 			// that claimed it must no longer revoke it.
 			if _, err := tx.Exec(ctx, `UPDATE agents SET self_enrolled = false, enrolled_by = NULL, role = 'coding-agent', description = NULL,
@@ -171,15 +174,28 @@ type principal struct {
 	// watchTokenHash is set instead of keyHash when the request used a watch
 	// token. Such a principal reaches only the poll and ack routes.
 	watchTokenHash string
+	// oauthTokenHash is set instead of keyHash when the request used an
+	// OAuth access token. Such a principal reaches only /mcp.
+	oauthTokenHash string
 }
 
 var errKeyRevoked = errors.New("agent key was revoked")
 
-// keyRevoked reports whether the request's agent key, or its watch token, no
-// longer exists. Admin and unauthenticated principals carry no key hash and
-// never count as revoked. A lookup error is returned separately, so callers can treat a
+// keyRevoked reports whether the request's agent key, watch token or OAuth
+// access token no longer exists. An OAuth token also counts as revoked once
+// it expires or its grant is revoked, so a long-lived /mcp request ends
+// then. Admin and unauthenticated principals carry no key hash and never
+// count as revoked. A lookup error is returned separately, so callers can treat a
 // transient database failure as an error rather than as a logout.
 func keyRevoked(ctx context.Context, pool keyLookup, p principal) (bool, error) {
+	if p.oauthTokenHash != "" && pool != nil {
+		var valid bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id
+			WHERE t.token_hash = $1 AND t.expires_at > now() AND g.revoked_at IS NULL)`, p.oauthTokenHash).Scan(&valid); err != nil {
+			return false, err
+		}
+		return !valid, nil
+	}
 	if p.watchTokenHash != "" && pool != nil {
 		var valid bool
 		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM watch_tokens WHERE token_hash = $1)`, p.watchTokenHash).Scan(&valid); err != nil {
@@ -239,6 +255,8 @@ type keyLookup interface {
 
 func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A 401 from /mcp points MCP clients at the OAuth metadata.
+		w = withBearerChallenge(w, r, authMode, adminKey)
 		key := requestKey(r)
 		// The machine claim route checks its own credential.
 		if r.Method == http.MethodPost && r.URL.Path == "/enroll" {
@@ -260,8 +278,39 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 			}
 		}
 
+		// OAuth discovery and client registration come before any token.
+		if oauthMetadataRoute(r.URL.Path) || (r.Method == http.MethodPost && (r.URL.Path == oauthRegisterPath || r.URL.Path == oauthRevokePath)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// The login routes check their own credentials: consent takes the
+		// admin key or an operator session, and the token endpoint takes
+		// codes and refresh tokens in its body.
+		if oauthLoginRoute(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// OAuth tokens never authenticate anything but /mcp, in any auth
+		// mode: an access token acts only there, and a refresh token is only
+		// accepted in the body of POST /oauth/token. The OAuth routes above
+		// ignore the header, so a client sending a stale bearer there is
+		// still served.
+		if (strings.HasPrefix(key, oauthAccessTokenPrefix) || strings.HasPrefix(key, oauthRefreshTokenPrefix)) &&
+			!matchesAdminKey(key, adminKey) {
+			if strings.HasPrefix(key, oauthRefreshTokenPrefix) {
+				http.Error(w, "unauthorized: an OAuth refresh token is only accepted by POST /oauth/token", http.StatusUnauthorized)
+				return
+			}
+			if r.URL.Path != "/mcp" {
+				http.Error(w, "unauthorized: an OAuth access token only works on /mcp", http.StatusUnauthorized)
+				return
+			}
+		}
+
 		switch r.URL.Path {
-		case "/health", "/", "/connect", "/dashboard.css", "/dashboard.js", "/approve.js",
+		case "/health", "/", "/connect", "/dashboard.css", "/dashboard.js", "/approve.js", "/consent.js",
 			// These check their own credentials: the approval page shows a
 			// sign-in form, approval takes the admin key or an operator
 			// session, and device codes are requested before any exists.
@@ -299,6 +348,14 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 				}
 				if ok {
 					p = watch
+				} else {
+					oauth, ok, handled := authenticateOAuthToken(w, r, pool, authMode, adminKey, key)
+					if handled {
+						return
+					}
+					if ok {
+						p = oauth
+					}
 				}
 			} else if err == nil {
 				p.keyHash = hashKey(key)

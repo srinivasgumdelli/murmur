@@ -188,13 +188,11 @@ func claimAgent(ctx context.Context, pool *pgxpool.Pool, agent, keyHash string, 
 		if err := lockAgentName(ctx, tx, agent); err != nil {
 			return err
 		}
-		inserted, err := tx.Exec(ctx, `INSERT INTO agents (name, session_id, role, status, self_enrolled, enrolled_by)
-			VALUES ($1, gen_random_uuid()::text, 'coding-agent', 'offline', true, $2)
-			ON CONFLICT (name) DO NOTHING`, agent, enrolledBy)
+		inserted, err := insertClaimedAgent(ctx, tx, agent, true, enrolledBy)
 		if err != nil {
 			return err
 		}
-		if inserted.RowsAffected() == 0 {
+		if !inserted {
 			// A retry can confirm its own prior claim. No key is returned.
 			var sameClaim bool
 			err := tx.QueryRow(ctx, `SELECT EXISTS (
@@ -209,20 +207,6 @@ func claimAgent(ctx context.Context, pool *pgxpool.Pool, agent, keyHash string, 
 			}
 			return nil
 		}
-		// Check after inserting the agent row, so a delete that just freed the
-		// name can no longer race with this check.
-		// Compare without letter case so "Reviewer" cannot pose as "reviewer".
-		var reserved bool
-		err = tx.QueryRow(ctx, `SELECT
-			EXISTS (SELECT 1 FROM reserved_agent_names WHERE lower(name) = lower($1))
-			OR EXISTS (SELECT 1 FROM api_keys WHERE lower(agent) = lower($1))
-			OR EXISTS (SELECT 1 FROM agents WHERE lower(name) = lower($1) AND name <> $1)`, agent).Scan(&reserved)
-		if err != nil {
-			return err
-		}
-		if reserved {
-			return errEnrollmentConflict
-		}
 
 		key, err := tx.Exec(ctx, `INSERT INTO api_keys (key_hash, agent) VALUES ($1, $2)
 			ON CONFLICT (key_hash) DO NOTHING`, keyHash, agent)
@@ -231,4 +215,36 @@ func claimAgent(ctx context.Context, pool *pgxpool.Pool, agent, keyHash string, 
 		}
 		return err
 	})
+}
+
+// insertClaimedAgent creates the agent row for a claim of an unused name. It
+// returns false, and changes nothing, when the name already exists. It
+// refuses with errEnrollmentConflict a reserved name, a name that has keys
+// without an agent, and a letter-case variant of another agent. Call it
+// under lockAgentName; on a refusal the caller's transaction must roll back.
+func insertClaimedAgent(ctx context.Context, tx pgx.Tx, agent string, selfEnrolled bool, enrolledBy *int64) (bool, error) {
+	inserted, err := tx.Exec(ctx, `INSERT INTO agents (name, session_id, role, status, self_enrolled, enrolled_by)
+		VALUES ($1, gen_random_uuid()::text, 'coding-agent', 'offline', $3, $2)
+		ON CONFLICT (name) DO NOTHING`, agent, enrolledBy, selfEnrolled)
+	if err != nil {
+		return false, err
+	}
+	if inserted.RowsAffected() == 0 {
+		return false, nil
+	}
+	// Check after inserting the agent row, so a delete that just freed the
+	// name can no longer race with this check.
+	// Compare without letter case so "Reviewer" cannot pose as "reviewer".
+	var reserved bool
+	err = tx.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM reserved_agent_names WHERE lower(name) = lower($1))
+		OR EXISTS (SELECT 1 FROM api_keys WHERE lower(agent) = lower($1))
+		OR EXISTS (SELECT 1 FROM agents WHERE lower(name) = lower($1) AND name <> $1)`, agent).Scan(&reserved)
+	if err != nil {
+		return false, err
+	}
+	if reserved {
+		return false, errEnrollmentConflict
+	}
+	return true, nil
 }
