@@ -367,6 +367,16 @@ func (b *oauthLoginBus) exec(sql string, args ...any) {
 	}
 }
 
+// grantRevoked reports whether agent's grant is revoked.
+func (b *oauthLoginBus) grantRevoked(agent string) bool {
+	b.t.Helper()
+	var revoked bool
+	if err := b.pool.QueryRow(b.ctx, `SELECT revoked_at IS NOT NULL FROM oauth_grants WHERE agent = $1`, agent).Scan(&revoked); err != nil {
+		b.t.Fatal(err)
+	}
+	return revoked
+}
+
 // with returns b reporting through t, for subtests.
 func (b *oauthLoginBus) with(t *testing.T) *oauthLoginBus {
 	c := *b
@@ -559,7 +569,6 @@ func TestOAuthAuthorizeValidation(t *testing.T) {
 		{func(q url.Values) { q.Del("code_challenge_method") }, "invalid_request"},
 		{func(q url.Values) { q.Set("code_challenge_method", "plain") }, "invalid_request"},
 		{func(q url.Values) { q.Set("code_challenge", "short") }, "invalid_request"},
-		{func(q url.Values) { q.Del("resource") }, "invalid_request"},
 		{func(q url.Values) { q.Set("resource", b.server.URL) }, "invalid_target"},
 		{func(q url.Values) { q.Set("resource", "https://other.example/mcp") }, "invalid_target"},
 		{func(q url.Values) { q.Set("scope", "mcp admin") }, "invalid_scope"},
@@ -588,10 +597,17 @@ func TestOAuthAuthorizeValidation(t *testing.T) {
 	q = b.authorizeParams(clientID, redirect)
 	q.Del("scope")
 	b.startLogin(q)
+	// No resource means this server's /mcp.
+	q = b.authorizeParams(clientID, redirect)
+	q.Del("resource")
+	id = b.startLogin(q)
+	if err := b.pool.QueryRow(ctx, `SELECT resource FROM oauth_requests WHERE request_id = $1`, id).Scan(&stored); err != nil || stored != b.server.URL+"/mcp" {
+		t.Fatalf("stored resource %q, %v", stored, err)
+	}
 
 	var pending int
-	if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM oauth_requests`).Scan(&pending); err != nil || pending != 3 {
-		t.Fatalf("%d requests stored, want 3", pending)
+	if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM oauth_requests`).Scan(&pending); err != nil || pending != 4 {
+		t.Fatalf("%d requests stored, want 4", pending)
 	}
 }
 
@@ -944,7 +960,9 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 		}
 		third := b.expectTokens(refreshForm(second.refresh, clientID))
 		b.expectMCP(third.access, http.StatusOK)
-		// Reusing a spent refresh token revokes the whole grant.
+		// Reusing a spent refresh token after the grace window revokes
+		// the whole grant.
+		b.exec(`UPDATE oauth_tokens SET used_at = now() - interval '61 seconds' WHERE token_hash = $1`, hashKey(first.refresh))
 		b.expectTokenError(refreshForm(first.refresh, clientID), "invalid_grant")
 		b.expectMCP(third.access, http.StatusUnauthorized)
 		b.expectMCP(first.access, http.StatusUnauthorized)
@@ -989,7 +1007,8 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 
 	t.Run("concurrent refreshes with one token", func(t *testing.T) {
 		b := b.with(t)
-		tokens := b.login(clientID, redirect, agent(), false)
+		name := agent()
+		tokens := b.login(clientID, redirect, name, false)
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}.Encode()
 		type result struct {
 			status int
@@ -1032,13 +1051,52 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 		if ok != 1 || failed != 1 {
 			t.Fatalf("%d succeeded and %d failed, want one each", ok, failed)
 		}
-		// The loser presented a spent token, so the grant is revoked.
-		b.expectMCP(issued, http.StatusUnauthorized)
-		var revoked bool
-		if err := b.pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM oauth_grants g JOIN oauth_requests r ON r.grant_id = g.id
-			WHERE g.id = (SELECT max(id) FROM oauth_grants)`).Scan(&revoked); err != nil || !revoked {
-			t.Fatalf("grant revoked = %v, %v", revoked, err)
+		// The loser presented a token spent moments ago by the same
+		// client, so the login survives and the winner's tokens work.
+		b.expectMCP(issued, http.StatusOK)
+		if revoked := b.grantRevoked(name); revoked {
+			t.Fatal("a concurrent refresh revoked the grant")
 		}
+	})
+
+	t.Run("reuse after the grace window revokes the grant", func(t *testing.T) {
+		b := b.with(t)
+		name := agent()
+		tokens := b.login(clientID, redirect, name, false)
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}
+		next := b.expectTokens(form)
+		b.exec(`UPDATE oauth_tokens SET used_at = now() - interval '61 seconds' WHERE token_hash = $1`, hashKey(tokens.refresh))
+		b.expectTokenError(form, "invalid_grant")
+		b.expectMCP(next.access, http.StatusUnauthorized)
+		if !b.grantRevoked(name) {
+			t.Fatal("late reuse left the grant live")
+		}
+	})
+
+	t.Run("reuse by another client within the grace window revokes the grant", func(t *testing.T) {
+		b := b.with(t)
+		name := agent()
+		tokens := b.login(clientID, redirect, name, false)
+		next := b.expectTokens(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}})
+		b.expectTokenError(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {otherClient}}, "invalid_grant")
+		b.expectMCP(next.access, http.StatusUnauthorized)
+		if !b.grantRevoked(name) {
+			t.Fatal("reuse by another client left the grant live")
+		}
+	})
+
+	t.Run("reuse within the grace window does not hand out the successor", func(t *testing.T) {
+		b := b.with(t)
+		name := agent()
+		tokens := b.login(clientID, redirect, name, false)
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}
+		next := b.expectTokens(form)
+		status, out := b.token(form)
+		if status != http.StatusBadRequest || out["error"] != "invalid_grant" || out["access_token"] != nil || out["refresh_token"] != nil {
+			t.Fatalf("reuse = %d %v", status, out)
+		}
+		b.expectMCP(next.access, http.StatusOK)
+		b.expectTokens(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {next.refresh}, "client_id": {clientID}})
 	})
 
 	t.Run("refresh failures look alike", func(t *testing.T) {

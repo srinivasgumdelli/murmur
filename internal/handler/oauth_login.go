@@ -42,6 +42,10 @@ const (
 	oauthCodeTTL         = 60 * time.Second
 	oauthRequestTTL      = 10 * time.Minute
 
+	// A spent refresh token presented again by the same client within this
+	// window is refused without revoking the grant.
+	oauthRefreshReuseGrace = 60 * time.Second
+
 	// /oauth/authorize is unauthenticated and stores a row, so bound it per
 	// source address, as registration is.
 	oauthAuthorizeLimit  = 20
@@ -223,19 +227,19 @@ func oauthAuthorize(pool *pgxpool.Pool, authMode, adminKey string, limiter *clai
 			fail("invalid_request", "PKCE is required with code_challenge_method=S256")
 		case !oauthCodeChallengePattern.MatchString(q.Get("code_challenge")):
 			fail("invalid_request", "code_challenge must be an S256 challenge")
-		case !q.Has("resource"):
-			fail("invalid_request", "resource is required and must be "+oauthResource(issuer))
-		case q.Get("resource") != oauthResource(issuer):
+		case q.Has("resource") && q.Get("resource") != oauthResource(issuer):
 			fail("invalid_target", "resource must be "+oauthResource(issuer))
 		case q.Has("scope") && !validOAuthScope(q.Get("scope")):
 			fail("invalid_scope", "the only scope is mcp")
 		default:
+			// An absent resource means this server's MCP endpoint.
+			resource := oauthResource(issuer)
 			id, err := randomToken()
 			if err == nil {
 				_, err = pool.Exec(r.Context(), `INSERT INTO oauth_requests
 					(request_id, client_id, redirect_uri, state, code_challenge, resource, source, expires_at)
 					VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))`,
-					id, client.ID, redirectURI, state, q.Get("code_challenge"), q.Get("resource"), source, oauthRequestTTL.Seconds())
+					id, client.ID, redirectURI, state, q.Get("code_challenge"), resource, source, oauthRequestTTL.Seconds())
 			}
 			if err != nil {
 				log.Printf("oauth authorize: store request: %v", err)
@@ -750,13 +754,14 @@ func exchangeOAuthCode(ctx context.Context, tx pgx.Tx, codeHash, clientID, redir
 func rotateOAuthRefreshToken(ctx context.Context, tx pgx.Tx, tokenHash, clientID string) (oauthTokenResult, error) {
 	var grantID int64
 	var kind, grantClient string
-	var used, expired, revoked bool
+	var used, recent, expired, revoked bool
 	// Locking the grant serializes refreshes of one grant.
-	err := tx.QueryRow(ctx, `SELECT t.grant_id, t.kind, t.used_at IS NOT NULL, t.expires_at <= now(),
+	err := tx.QueryRow(ctx, `SELECT t.grant_id, t.kind, t.used_at IS NOT NULL,
+			COALESCE(t.used_at >= now() - make_interval(secs => $2), false), t.expires_at <= now(),
 			g.client_id, g.revoked_at IS NOT NULL
 		FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id
-		WHERE t.token_hash = $1 FOR UPDATE OF t, g`, tokenHash).
-		Scan(&grantID, &kind, &used, &expired, &grantClient, &revoked)
+		WHERE t.token_hash = $1 FOR UPDATE OF t, g`, tokenHash, oauthRefreshReuseGrace.Seconds()).
+		Scan(&grantID, &kind, &used, &recent, &expired, &grantClient, &revoked)
 	invalid := tokenError("invalid_grant", "the refresh token is not valid")
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && kind != "refresh") {
 		return invalid, nil
@@ -765,6 +770,14 @@ func rotateOAuthRefreshToken(ctx context.Context, tx pgx.Tx, tokenHash, clientID
 		return oauthTokenResult{}, err
 	}
 	if used {
+		// Two copies of one login (say, a shared keychain) can refresh at
+		// once. The loser of that race gets invalid_grant without ending
+		// the login; later reuse, or reuse by another client, is treated
+		// as theft and revokes the grant. The successor pair is never
+		// handed out again.
+		if recent && grantClient == clientID {
+			return invalid, nil
+		}
 		if _, err := revokeOAuthGrant(ctx, tx, grantID); err != nil {
 			return oauthTokenResult{}, err
 		}
