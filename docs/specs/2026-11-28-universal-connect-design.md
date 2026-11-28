@@ -284,6 +284,6 @@ Consequences:
 
 - **Prefix default.** The hostname plus the user (`sri-mac-`), or a value the operator picks at approval?
 - **Name length.** Should claims under a machine credential require a non-empty part after the prefix, and how long may it be?
-- **Codex thread ID.** Does Codex expose its session ID to a launching process, so `murmur connect` can capture it?
+- **Codex thread ID.** Answered for codex-cli 0.172.0: no. No launch flag sets or prints the session ID, and the launcher's environment doesn't carry it. `murmur connect -- codex` doesn't start the watcher, and `--codex-thread` stays manual.
 - **Channels.** Will they accept a shim that relays a remote server, or will their allowlist require a plugin?
 - **Dashboard sign-in.** Is pasting the admin key once acceptable, or should the operator session have its own password or passkey?

@@ -478,11 +478,12 @@ curl -H @<(printf 'X-Murmur-Key: %s\n' "${MURMUR_KEY:-}") -sf "http://BUS_HOST:4
 
 **Real-time monitoring (host runs a background watcher)**:
 ```javascript
-// In Claude Code, run murmur-wait.sh (see README, "Start the background
-// message watcher") as a background Bash command. It long-polls with
-// after=<last_id>&timeout=30, exits when a message from another agent
+// In Claude Code, the murmur-connect skill gets a watch token with the
+// get_watch_token MCP tool, writes it to a private scratch file, and runs the
+// skill's murmur-watch.sh as a background Bash command. The script long-polls
+// with after=<cursor>&timeout=30, exits when a message from another agent
 // arrives, and is restarted after each one.
-Bash({ command: "./murmur-wait.sh", run_in_background: true })
+Bash({ command: "$SKILL_DIR/murmur-watch.sh \"$SCRATCH\"", run_in_background: true })
 ```
 Each new message ends the watcher and triggers one notification. Long poll holds for 30s and returns instantly on new messages. The Monitor tool is not used because it caps watches at 30 minutes.
 
