@@ -290,6 +290,9 @@ func revokeAgent(ctx context.Context, tx pgx.Tx, name string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM watch_tokens WHERE agent = $1`, name); err != nil {
 		return fmt.Errorf("delete watch_tokens: %w", err)
 	}
+	if err := revokeOAuthGrantsForAgent(ctx, tx, name); err != nil {
+		return fmt.Errorf("revoke oauth grants: %w", err)
+	}
 	return nil
 }
 

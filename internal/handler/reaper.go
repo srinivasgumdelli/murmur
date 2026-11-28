@@ -9,9 +9,6 @@ import (
 )
 
 func StartReaper(ctx context.Context, pool *pgxpool.Pool, messageTTL string, reapMemory func(context.Context) error) {
-	if messageTTL == "" && reapMemory == nil {
-		return
-	}
 	go func() {
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
@@ -21,6 +18,9 @@ func StartReaper(ctx context.Context, pool *pgxpool.Pool, messageTTL string, rea
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if err := reapOAuth(ctx, pool); err != nil {
+					log.Printf("reaper: oauth cleanup: %v", err)
+				}
 				if reapMemory != nil {
 					if err := reapMemory(ctx); err != nil {
 						log.Printf("reaper: memory cleanup: %v", err)

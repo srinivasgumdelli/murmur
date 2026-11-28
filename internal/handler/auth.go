@@ -140,6 +140,9 @@ func issueKey(ctx context.Context, pool *pgxpool.Pool, req createKeyRequest, key
 			if _, err := tx.Exec(ctx, `DELETE FROM watch_tokens WHERE agent = $1`, req.Agent); err != nil {
 				return err
 			}
+			if err := revokeOAuthGrantsForAgent(ctx, tx, req.Agent); err != nil {
+				return err
+			}
 			// The name now belongs to the operator, so revoking the machine
 			// that claimed it must no longer revoke it.
 			if _, err := tx.Exec(ctx, `UPDATE agents SET self_enrolled = false, enrolled_by = NULL, role = 'coding-agent', description = NULL,
@@ -263,7 +266,7 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 		}
 
 		// OAuth discovery and client registration come before any token.
-		if oauthMetadataRoute(r.URL.Path) || (r.Method == http.MethodPost && r.URL.Path == oauthRegisterPath) {
+		if oauthMetadataRoute(r.URL.Path) || (r.Method == http.MethodPost && (r.URL.Path == oauthRegisterPath || r.URL.Path == oauthRevokePath)) {
 			next.ServeHTTP(w, r)
 			return
 		}
