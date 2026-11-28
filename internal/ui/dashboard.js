@@ -6,6 +6,9 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", tim
 const numberFormat = new Intl.NumberFormat();
 let key = "";
 let identity = null;
+// An operator signs in once with the admin key; the page then relies on the
+// HttpOnly session cookie and never keeps the key.
+let operator = false;
 let activeTab = "messages";
 let agents = [];
 let channels = new Set();
@@ -42,6 +45,31 @@ function recent(agent) {
   return agent.status === "online" && Date.now() - Date.parse(agent.last_seen) <= 90_000;
 }
 
+function csrfToken() {
+  for (const part of document.cookie.split(";")) {
+    const [name, ...value] = part.trim().split("=");
+    if (name === "murmur_csrf") return value.join("=");
+  }
+  return "";
+}
+
+async function signIn(adminKey) {
+  const response = await fetch("/operator/session", {
+    method: "POST", cache: "no-store", redirect: "error",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ admin_key: adminKey }),
+  });
+  if (!response.ok) {
+    const error = new Error(`HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+}
+
+async function signOut() {
+  await fetch("/operator/session", { method: "DELETE", cache: "no-store", redirect: "error", headers: { "X-Murmur-CSRF": csrfToken() } });
+}
+
 async function request(path, signal, credential = key, acceptUnavailable = false) {
   const options = { cache: "no-store", redirect: "error", signal, headers: {} };
   if (credential) options.headers["X-Murmur-Key"] = credential;
@@ -69,7 +97,9 @@ function showIdentity() {
   let note = "Use an agent key to verify your identity, or the admin key to see enrollment status.";
   if (identity?.admin) {
     label = "Operator access";
-    note = "Viewing the bus as an administrator. The key is held in this page.";
+    note = operator
+      ? "Signed in as the operator. The browser holds a session cookie, not the admin key."
+      : "Viewing the bus as an administrator. The key is held in this page.";
   } else if (identity?.chat_auth === "off") {
     label = "Full bus";
     note = `Key verified for ${identity.agent}. Chat authentication is off, so this dashboard shows the full bus.`;
@@ -320,7 +350,11 @@ byId("memory-form").addEventListener("submit", event => {
   event.preventDefault();
   load(true);
 });
-byId("forget").addEventListener("click", () => {
+byId("forget").addEventListener("click", async () => {
+  if (operator) {
+    operator = false;
+    await signOut().catch(error => console.error("Murmur sign-out failed", error));
+  }
   byId("key").value = "";
   byId("access-error").hidden = true;
   setIdentity("", null);
@@ -334,7 +368,15 @@ byId("key-form").addEventListener("submit", async event => {
   byId("access-error").hidden = true;
   try {
     const actor = await request("/identity", AbortSignal.timeout(10_000), candidate);
-    setIdentity(candidate, actor);
+    if (actor.admin) {
+      // Trade the admin key for a session, then drop it from the page.
+      await signIn(candidate);
+      operator = true;
+      setIdentity("", actor);
+    } else {
+      operator = false;
+      setIdentity(candidate, actor);
+    }
     byId("key").value = "";
     showAccess(false);
     byId("access").focus();
@@ -345,4 +387,11 @@ byId("key-form").addEventListener("submit", async event => {
     submit.disabled = false;
   }
 });
+// Resume an operator session from an earlier sign-in, if one is still valid.
+request("/identity", AbortSignal.timeout(10_000), "").then(actor => {
+  if (actor.admin && !key) {
+    operator = true;
+    setIdentity("", actor);
+  }
+}).catch(() => {});
 load();

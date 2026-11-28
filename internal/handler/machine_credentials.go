@@ -75,11 +75,11 @@ func installMachineCredentialRoutes(mux *http.ServeMux, pool *pgxpool.Pool, admi
 				return
 			}
 			key := requestKey(r)
-			if key == "" {
+			if key == "" && !operatorSignedIn(r.Context()) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			if !matchesAdminKey(key, adminKey) {
+			if !isAdminRequest(r, adminKey) {
 				http.Error(w, "forbidden: machine credentials require the admin key", http.StatusForbidden)
 				return
 			}
@@ -141,9 +141,7 @@ func createMachineCredential(pool *pgxpool.Pool, w http.ResponseWriter, r *http.
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	var id int64
-	err = pool.QueryRow(r.Context(), `INSERT INTO machine_credentials (secret_hash, prefix, description, created_by)
-		VALUES ($1, $2, $3, 'installer') RETURNING id`, hashKey(secret), req.Prefix, req.Description).Scan(&id)
+	id, err := insertMachineCredential(r.Context(), pool, hashKey(secret), req.Prefix, req.Description, "installer")
 	if err != nil {
 		log.Printf("insert machine credential: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -156,6 +154,14 @@ func createMachineCredential(pool *pgxpool.Pool, w http.ResponseWriter, r *http.
 		ID     int64  `json:"id"`
 		Secret string `json:"secret"`
 	}{ID: id, Secret: secret})
+}
+
+// insertMachineCredential stores a credential by the hash of its secret.
+func insertMachineCredential(ctx context.Context, q keyLookup, secretHash, prefix, description, createdBy string) (int64, error) {
+	var id int64
+	err := q.QueryRow(ctx, `INSERT INTO machine_credentials (secret_hash, prefix, description, created_by)
+		VALUES ($1, $2, $3, $4) RETURNING id`, secretHash, prefix, description, createdBy).Scan(&id)
+	return id, err
 }
 
 func listMachineCredentials(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {

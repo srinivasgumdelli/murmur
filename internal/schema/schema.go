@@ -105,6 +105,32 @@ CREATE TABLE IF NOT EXISTS machine_credentials (
 -- Records which machine credential claimed a self-enrolled name.
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS enrolled_by BIGINT REFERENCES machine_credentials(id);
 CREATE INDEX IF NOT EXISTS idx_agents_enrolled_by ON agents (enrolled_by);
+-- A device request asks an operator to approve a new machine credential.
+-- Only the SHA-256 of the device code is stored. Approval creates the
+-- credential with an unusable secret hash; the real secret is minted and
+-- returned once, when the device exchanges its code.
+CREATE TABLE IF NOT EXISTS device_requests (
+    device_code_hash TEXT PRIMARY KEY,
+    user_code        TEXT NOT NULL UNIQUE,
+    description      TEXT NOT NULL,
+    requested_prefix TEXT NOT NULL,
+    source           TEXT NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at       TIMESTAMPTZ NOT NULL,
+    last_polled_at   TIMESTAMPTZ,
+    approved_at      TIMESTAMPTZ,
+    denied_at        TIMESTAMPTZ,
+    exchanged_at     TIMESTAMPTZ,
+    credential_id    BIGINT REFERENCES machine_credentials(id)
+);
+-- A dashboard operator session. id_hash is an HMAC of the session ID keyed
+-- with the admin key, so rotating the admin key ends every session.
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    id_hash    TEXT PRIMARY KEY,
+    csrf_hash  TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
 CREATE TABLE IF NOT EXISTS murmur_schema_migrations (name TEXT PRIMARY KEY);
 DO $$
 BEGIN

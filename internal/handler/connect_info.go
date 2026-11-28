@@ -21,14 +21,7 @@ func ConnectInfo(authMode string, enrollmentPort func() int) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		base := "http://localhost:4444"
-		if hostPattern.MatchString(r.Host) {
-			scheme := "http"
-			if r.TLS != nil {
-				scheme = "https"
-			}
-			base = scheme + "://" + r.Host
-		}
+		base := requestBase(r)
 		port := 0
 		if enrollmentPort != nil {
 			port = enrollmentPort()
@@ -38,6 +31,19 @@ func ConnectInfo(authMode string, enrollmentPort func() int) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write([]byte(connectInstructions(base, authMode, port)))
 	}
+}
+
+// requestBase returns the bus URL the client used, or the default address
+// when the Host header is not a plain host[:port].
+func requestBase(r *http.Request) string {
+	if !hostPattern.MatchString(r.Host) {
+		return "http://localhost:4444"
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
 }
 
 func connectInstructions(base, authMode string, enrollmentPort int) string {

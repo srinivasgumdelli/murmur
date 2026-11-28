@@ -191,6 +191,8 @@ func run() error {
 	mux.HandleFunc("/agents", handler.Agents(pool))
 	mux.HandleFunc("/keys", handler.Keys(pool, adminKey))
 	handler.InstallMachineCredentialRoutes(mux, pool, adminKey)
+	handler.InstallOperatorSessionRoutes(mux, pool, adminKey)
+	handler.InstallDeviceRoutes(mux, pool, adminKey)
 	mux.HandleFunc("GET /identity", handler.Identity(authMode))
 	mux.HandleFunc("/health", handler.Health(pool, startTime, memoryCheck, func() int { return int(enrollmentPort.Load()) }))
 	handler.InstallMemoryRoutes(mux, memoryService, authMode)
@@ -211,7 +213,9 @@ func run() error {
 		dashboard(w, r)
 	})
 
-	srv := handler.AuthMiddleware(pool, authMode, adminKey, mux)
+	// Operator sessions wrap the auth middleware, which treats a signed-in
+	// operator as the admin key.
+	srv := handler.OperatorSessions(pool, adminKey, handler.AuthMiddleware(pool, authMode, adminKey, mux))
 	if authMode != "" && authMode != "off" {
 		log.Printf("auth mode: %s", authMode)
 	}
