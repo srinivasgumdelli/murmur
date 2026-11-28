@@ -213,7 +213,7 @@ func run() error {
 	mux.Handle("/mcp", handler.MCP(pool, memoryService, authMode))
 	// The bus URL itself is the onboarding entry point: agents and curl get
 	// connection instructions, browsers get the dashboard.
-	connectInfo := handler.ConnectInfo(authMode, func() int { return int(enrollmentPort.Load()) })
+	connectInfo := handler.ConnectInfo(authMode, adminKey, func() int { return int(enrollmentPort.Load()) })
 	dashboard := ui.Handler()
 	mux.HandleFunc("/connect", connectInfo)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
