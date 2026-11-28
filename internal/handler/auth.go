@@ -52,7 +52,7 @@ func Keys(pool *pgxpool.Pool, adminKey string) http.HandlerFunc {
 			http.Error(w, "key management disabled (MURMUR_ADMIN_KEY not set)", http.StatusNotFound)
 			return
 		}
-		if !isAdminRequest(r, adminKey) {
+		if !matchesAdminKey(requestKey(r), adminKey) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -263,8 +263,9 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 		switch r.URL.Path {
 		case "/health", "/", "/connect", "/dashboard.css", "/dashboard.js", "/approve.js",
 			// These check their own credentials: the approval page shows a
-			// sign-in form, and device codes are requested before any exists.
-			"/approve", "/operator/session", "/device/code", "/device/token":
+			// sign-in form, approval takes the admin key or an operator
+			// session, and device codes are requested before any exists.
+			"/approve", "/operator/session", "/device/code", "/device/token", "/device/approve", "/device/deny":
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -273,7 +274,7 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 		if !identityRoute && (authMode == "" || authMode == "off") {
 			// Chat remains open. The configured admin key can still manage
 			// protected roles when the server is running without chat auth.
-			if matchesAdminKey(key, adminKey) || (key == "" && operatorSignedIn(r.Context())) {
+			if matchesAdminKey(key, adminKey) {
 				r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{admin: true}))
 			}
 			next.ServeHTTP(w, r)
@@ -282,7 +283,7 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 
 		var p principal
 		switch {
-		case matchesAdminKey(key, adminKey), key == "" && operatorSignedIn(r.Context()):
+		case matchesAdminKey(key, adminKey):
 			p.admin = true
 		case key != "":
 			err := pool.QueryRow(r.Context(),

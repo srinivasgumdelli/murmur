@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -93,13 +95,24 @@ func TestDeviceFlowAgainstRealBus(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("sign-in returned %d", resp.StatusCode)
 	}
+	// The approval page carries the CSRF token; no cookie does.
 	base, _ := url.Parse(server.URL)
-	var csrf string
 	for _, c := range jar.Cookies(base) {
-		if c.Name == "murmur_csrf" {
-			csrf = c.Value
+		if c.Name != "murmur_session" {
+			t.Fatalf("sign-in set cookie %q", c.Name)
 		}
 	}
+	page, err := browser.Get(server.URL + "/approve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageBody, _ := io.ReadAll(page.Body)
+	page.Body.Close()
+	match := regexp.MustCompile(`data-csrf="([0-9a-f]+)"`).FindSubmatch(pageBody)
+	if match == nil {
+		t.Fatalf("approval page has no CSRF token:\n%s", pageBody)
+	}
+	csrf := string(match[1])
 
 	// The operator approves on the first wait, with a narrower prefix than
 	// requested. Later waits happen while the server still answers

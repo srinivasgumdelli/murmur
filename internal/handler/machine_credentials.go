@@ -75,11 +75,11 @@ func installMachineCredentialRoutes(mux *http.ServeMux, pool *pgxpool.Pool, admi
 				return
 			}
 			key := requestKey(r)
-			if key == "" && !operatorSignedIn(r.Context()) {
+			if key == "" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			if !isAdminRequest(r, adminKey) {
+			if !matchesAdminKey(key, adminKey) {
 				http.Error(w, "forbidden: machine credentials require the admin key", http.StatusForbidden)
 				return
 			}

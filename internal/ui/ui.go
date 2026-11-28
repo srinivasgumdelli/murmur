@@ -54,6 +54,9 @@ type ApprovePage struct {
 	Enabled      bool
 	SignedIn     bool
 	SignInFailed bool
+	// CSRFToken is the session's token, rendered for the page script to
+	// send with approve, deny and sign-out.
+	CSRFToken string
 	// Code is the validated code to prefill or carry through sign-in.
 	Code string
 	// Notice explains why a code shows no request.

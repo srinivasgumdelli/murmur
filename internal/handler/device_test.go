@@ -126,6 +126,8 @@ func TestDeviceApproval(root *testing.T) {
 	build := func(adminKey string, codeLimiter, signInLimiter *claimLimiter) handlers {
 		mux := http.NewServeMux()
 		mux.Handle("/keys", Keys(pool, adminKey))
+		mux.HandleFunc("/agents/", Agents(pool))
+		mux.HandleFunc("/agents", Agents(pool))
 		mux.HandleFunc("GET /identity", Identity("required"))
 		installMachineCredentialRoutes(mux, pool, adminKey, &claimLimiter{limit: 1000, window: time.Minute, now: time.Now})
 		installOperatorSessionRoutes(mux, pool, adminKey, signInLimiter)
@@ -144,7 +146,8 @@ func TestDeviceApproval(root *testing.T) {
 		session                                            *session
 	}
 	// Every response is checked: the admin key must never appear in a body,
-	// a header, or a cookie.
+	// a header, or a cookie, and the only cookie ever set is the HttpOnly
+	// session cookie.
 	send := func(handler http.Handler, c call) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body)).WithContext(ctx)
@@ -160,7 +163,6 @@ func TestDeviceApproval(root *testing.T) {
 		}
 		if c.session != nil {
 			req.AddCookie(&http.Cookie{Name: operatorSessionCookie, Value: c.session.id})
-			req.AddCookie(&http.Cookie{Name: operatorCSRFCookie, Value: c.session.csrf})
 		}
 		if c.csrf != "" {
 			req.Header.Set(operatorCSRFHeader, c.csrf)
@@ -178,6 +180,11 @@ func TestDeviceApproval(root *testing.T) {
 				if strings.Contains(v, admin) {
 					t.Fatalf("%s %s: header %s contains the admin key", c.method, c.path, name)
 				}
+			}
+		}
+		for _, cookie := range rec.Result().Cookies() {
+			if cookie.Name != operatorSessionCookie || !cookie.HttpOnly {
+				t.Fatalf("%s %s: set cookie %+v", c.method, c.path, cookie)
 			}
 		}
 		return rec
@@ -244,23 +251,23 @@ func TestDeviceApproval(root *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 			t.Fatal(err)
 		}
-		s := &session{}
-		for _, c := range rec.Result().Cookies() {
-			switch c.Name {
-			case operatorSessionCookie:
-				if !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != "/" || c.MaxAge != 12*3600 {
-					t.Fatalf("session cookie attributes: %+v", c)
-				}
-				s.id = c.Value
-			case operatorCSRFCookie:
-				if c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != "/" {
-					t.Fatalf("csrf cookie attributes: %+v", c)
-				}
-				s.csrf = c.Value
-			}
+		s := &session{csrf: out.CSRFToken}
+		cookies := rec.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("sign-in set %d cookies, want only the session cookie", len(cookies))
 		}
-		if s.id == "" || s.csrf == "" || s.csrf != out.CSRFToken || s.id == s.csrf {
-			t.Fatalf("sign-in cookies %+v, csrf %q", s, out.CSRFToken)
+		c := cookies[0]
+		if c.Name != operatorSessionCookie || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode || c.Path != "/" || c.MaxAge != 30*60 {
+			t.Fatalf("session cookie attributes: %+v", c)
+		}
+		s.id = c.Value
+		if s.id == "" || s.csrf == "" || s.id == s.csrf {
+			t.Fatalf("sign-in session %+v", s)
+		}
+		// The signed-in approval page carries the same token for its script.
+		page := expect(handler, call{method: http.MethodGet, path: "/approve", session: s}, http.StatusOK).Body.String()
+		if !strings.Contains(page, `data-csrf="`+s.csrf+`"`) {
+			t.Fatalf("approval page does not carry the session's CSRF token:\n%s", page)
 		}
 		// Only hashes are stored.
 		var stored int
@@ -470,31 +477,71 @@ func TestDeviceApproval(root *testing.T) {
 		decide(h.required, operator, "approve", "BCDF-GHJK", "vic-", http.StatusNotFound)
 	})
 
-	run("operator session on admin routes", func() {
-		expect(h.required, call{method: http.MethodGet, path: "/machine-credentials", session: operator}, http.StatusOK)
-		rec := expect(h.required, call{method: http.MethodGet, path: "/identity", session: operator}, http.StatusOK)
-		if !strings.Contains(rec.Body.String(), `"admin":true`) {
-			t.Fatalf("identity %s", rec.Body)
-		}
-		create := call{method: http.MethodPost, path: "/machine-credentials", body: `{"prefix":"cookie-","description":"via session"}`, session: operator}
-		expect(h.required, create, http.StatusForbidden)
-		create.csrf = operator.csrf
-		expect(h.required, create, http.StatusCreated)
-		keys := call{method: http.MethodPost, path: "/keys", body: `{"agent":"cookie-agent","enroll":true}`, session: operator}
-		expect(h.required, keys, http.StatusForbidden)
-		keys.csrf = operator.csrf
-		expect(h.required, keys, http.StatusCreated)
-		// A key header takes precedence over the cookie.
-		expect(h.required, call{method: http.MethodGet, path: "/machine-credentials", key: "mmr_wrong", session: operator}, http.StatusUnauthorized)
-
-		// A machine secret or a watch token is never upgraded by the cookie.
-		rec = expect(h.required, call{method: http.MethodPost, path: "/machine-credentials", key: admin, body: `{"prefix":"upgrade-","description":"d"}`}, http.StatusCreated)
-		var machine struct {
+	run("operator session only covers device approval", func() {
+		// Seed what the refused requests would change.
+		expect(h.required, call{method: http.MethodPost, path: "/keys", key: admin, body: `{"agent":"cookie-agent","enroll":true}`}, http.StatusCreated)
+		rec := expect(h.required, call{method: http.MethodPost, path: "/machine-credentials", key: admin, body: `{"prefix":"cookie-","description":"seed"}`}, http.StatusCreated)
+		var seeded struct {
+			ID     int64  `json:"id"`
 			Secret string `json:"secret"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &machine); err != nil {
+		if err := json.Unmarshal(rec.Body.Bytes(), &seeded); err != nil {
 			t.Fatal(err)
 		}
+
+		// A valid cookie and its correct CSRF token reach no admin route.
+		for _, c := range []call{
+			{method: http.MethodPost, path: "/keys", body: `{"agent":"cookie-other","enroll":true}`},
+			{method: http.MethodDelete, path: "/agents/cookie-agent"},
+			{method: http.MethodPost, path: "/machine-credentials", body: `{"prefix":"cookie2-","description":"via session"}`},
+			{method: http.MethodGet, path: "/machine-credentials"},
+			{method: http.MethodDelete, path: fmt.Sprintf("/machine-credentials/%d", seeded.ID)},
+			{method: http.MethodGet, path: "/identity"},
+		} {
+			c.session, c.csrf = operator, operator.csrf
+			if rec := send(h.required, c); rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s with the operator session returned %d, want 401: %s", c.method, c.path, rec.Code, rec.Body)
+			}
+		}
+		for _, c := range []call{
+			{method: http.MethodPost, path: "/keys", body: `{"agent":"cookie-other","enroll":true}`},
+			{method: http.MethodPost, path: "/machine-credentials", body: `{"prefix":"cookie2-","description":"via session"}`},
+			{method: http.MethodDelete, path: fmt.Sprintf("/machine-credentials/%d", seeded.ID)},
+		} {
+			c.session, c.csrf = operator, operator.csrf
+			if rec := send(h.off, c); rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s with the operator session and chat auth off returned %d, want 401", c.method, c.path, rec.Code)
+			}
+		}
+		// With chat auth off the roster is open, but the cookie adds no admin
+		// fields to it, and /identity does not call it the admin.
+		roster := send(h.off, call{method: http.MethodGet, path: "/agents", session: operator, csrf: operator.csrf}).Body.String()
+		if !strings.Contains(roster, "cookie-agent") || strings.Contains(roster, "key_enrolled") {
+			t.Fatalf("roster with the operator session: %s", roster)
+		}
+		if strings.Contains(send(h.off, call{method: http.MethodGet, path: "/identity", session: operator}).Body.String(), `"admin":true`) {
+			t.Fatalf("identity treats the operator session as the admin")
+		}
+		// Nothing changed.
+		var keyed, other, creds int
+		var revoked bool
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM api_keys WHERE agent = 'cookie-agent'),
+				(SELECT count(*) FROM agents WHERE name = 'cookie-other'),
+				(SELECT count(*) FROM machine_credentials WHERE prefix = 'cookie2-'),
+				(SELECT revoked_at IS NOT NULL FROM machine_credentials WHERE id = $1)`, seeded.ID).Scan(&keyed, &other, &creds, &revoked); err != nil {
+			t.Fatal(err)
+		}
+		if keyed != 1 || other != 0 || creds != 0 || revoked {
+			t.Fatalf("operator session changed state: keys %d, other agent %d, credentials %d, revoked %v", keyed, other, creds, revoked)
+		}
+		// The admin key still works on those routes.
+		expect(h.required, call{method: http.MethodGet, path: "/machine-credentials", key: admin}, http.StatusOK)
+		roster = expect(h.required, call{method: http.MethodGet, path: "/agents", key: admin}, http.StatusOK).Body.String()
+		if !strings.Contains(roster, "key_enrolled") {
+			t.Fatalf("admin roster lacks admin fields: %s", roster)
+		}
+
+		// A machine secret or a watch token is never upgraded by the cookie.
 		watch, err := generateWatchToken()
 		if err != nil {
 			t.Fatal(err)
@@ -502,15 +549,20 @@ func TestDeviceApproval(root *testing.T) {
 		if _, err := pool.Exec(ctx, `INSERT INTO watch_tokens (token_hash, agent, expires_at) VALUES ($1, 'cookie-agent', now() + interval '1 hour')`, hashKey(watch)); err != nil {
 			t.Fatal(err)
 		}
-		for _, key := range []string{machine.Secret, watch} {
+		for _, key := range []string{seeded.Secret, watch} {
 			for _, handler := range []http.Handler{h.required, h.off} {
-				// With chat auth off a watch token is just an unknown key, so
-				// the refusal may be 403 rather than 401.
 				for _, c := range []call{
-					{method: http.MethodGet, path: "/machine-credentials", key: key, session: operator},
+					{method: http.MethodGet, path: "/approve", key: key, session: operator},
 					{method: http.MethodPost, path: "/device/approve", key: key, session: operator, csrf: operator.csrf, body: `{"user_code":"BCDF-GHJK","prefix":"x-"}`},
 				} {
-					if rec := send(handler, c); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+					rec := send(handler, c)
+					if c.method == http.MethodGet {
+						if !strings.Contains(rec.Body.String(), `name="admin_key"`) && rec.Code != http.StatusUnauthorized {
+							t.Fatalf("%s %s with %.4s key and cookie was signed in", c.method, c.path, key)
+						}
+						continue
+					}
+					if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 						t.Fatalf("%s %s with %.4s key and cookie returned %d", c.method, c.path, key, rec.Code)
 					}
 				}
@@ -529,7 +581,7 @@ func TestDeviceApproval(root *testing.T) {
 		if loc := rec.Header().Get("Location"); loc != "/approve?code=BCDF-GHJK" {
 			t.Fatalf("redirect to %q", loc)
 		}
-		if len(rec.Result().Cookies()) != 2 {
+		if len(rec.Result().Cookies()) != 1 {
 			t.Fatalf("form sign-in set %d cookies", len(rec.Result().Cookies()))
 		}
 		form = url.Values{"admin_key": {"wrong"}, "code": {"https://evil.example/"}}.Encode()
@@ -551,19 +603,18 @@ func TestDeviceApproval(root *testing.T) {
 
 	run("session expiry and sign-out", func() {
 		s := signIn(h.required)
-		expect(h.required, call{method: http.MethodGet, path: "/identity", session: s}, http.StatusOK)
 		if _, err := pool.Exec(ctx, `UPDATE operator_sessions SET expires_at = now() - interval '1 second' WHERE id_hash = $1`, sessionIDHash(admin, s.id)); err != nil {
 			t.Fatal(err)
 		}
-		expect(h.required, call{method: http.MethodGet, path: "/identity", session: s}, http.StatusUnauthorized)
-		expect(h.required, call{method: http.MethodGet, path: "/machine-credentials", session: s}, http.StatusUnauthorized)
+		body := `{"user_code":"BCDF-GHJK"}`
+		expect(h.required, call{method: http.MethodPost, path: "/device/deny", body: body, session: s, csrf: s.csrf}, http.StatusUnauthorized)
 		page := expect(h.required, call{method: http.MethodGet, path: "/approve", session: s}, http.StatusOK).Body.String()
 		if !strings.Contains(page, `name="admin_key"`) {
 			t.Fatalf("expired session still signed in")
 		}
 		var expiresIn float64
-		if err := pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM expires_at - created_at) FROM operator_sessions WHERE id_hash = $1`, sessionIDHash(admin, operator.id)).Scan(&expiresIn); err != nil || expiresIn != 12*3600 {
-			t.Fatalf("session lifetime %v s (%v), want 12 hours", expiresIn, err)
+		if err := pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM expires_at - created_at) FROM operator_sessions WHERE id_hash = $1`, sessionIDHash(admin, operator.id)).Scan(&expiresIn); err != nil || expiresIn != 30*60 {
+			t.Fatalf("session lifetime %v s (%v), want 30 minutes", expiresIn, err)
 		}
 
 		s = signIn(h.required)
@@ -574,15 +625,19 @@ func TestDeviceApproval(root *testing.T) {
 				t.Fatalf("sign-out cookie %+v not cleared", c)
 			}
 		}
-		expect(h.required, call{method: http.MethodGet, path: "/identity", session: s}, http.StatusUnauthorized)
+		page = expect(h.required, call{method: http.MethodGet, path: "/approve", session: s}, http.StatusOK).Body.String()
+		if !strings.Contains(page, `name="admin_key"`) {
+			t.Fatalf("signed-out session still signed in")
+		}
 		// Signing out with no session just clears the cookies.
 		expect(h.required, call{method: http.MethodDelete, path: "/operator/session"}, http.StatusNoContent)
 	})
 
 	run("rotating the admin key ends sessions", func() {
 		rotated := build(admin+"-rotated", unlimited(), unlimited())
-		expect(rotated.required, call{method: http.MethodGet, path: "/identity", session: operator}, http.StatusUnauthorized)
-		expect(h.required, call{method: http.MethodGet, path: "/identity", session: operator}, http.StatusOK)
+		body := `{"user_code":"BCDF-GHJK"}`
+		expect(rotated.required, call{method: http.MethodPost, path: "/device/deny", body: body, session: operator, csrf: operator.csrf}, http.StatusUnauthorized)
+		expect(h.required, call{method: http.MethodPost, path: "/device/deny", body: body, session: operator, csrf: operator.csrf}, http.StatusNotFound)
 	})
 
 	run("code rate limit and validation", func() {

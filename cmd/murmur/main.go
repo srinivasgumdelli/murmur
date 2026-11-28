@@ -218,8 +218,8 @@ func run() error {
 		dashboard(w, r)
 	})
 
-	// Operator sessions wrap the auth middleware, which treats a signed-in
-	// operator as the admin key.
+	// Operator sessions wrap the auth middleware. The session cookie only
+	// reaches the device approval routes, which check it themselves.
 	srv := handler.OperatorSessions(pool, adminKey, handler.AuthMiddleware(pool, authMode, adminKey, mux))
 	if authMode != "" && authMode != "off" {
 		log.Printf("auth mode: %s", authMode)

@@ -15,7 +15,7 @@
       {{if .SignedIn}}<div class="header-actions"><span class="status" data-state="ok">Operator</span><button id="sign-out" class="button button-dark" type="button">Sign out</button></div>{{end}}
     </div>
   </header>
-  <main class="frame narrow">
+  <main id="approve" class="frame narrow" data-csrf="{{.CSRFToken}}">
     <div class="page-title">
       <div>
         <h1>Approve a machine</h1>
@@ -28,7 +28,7 @@
     {{else if not .SignedIn}}
     <section class="surface approve-card" aria-labelledby="signin-title">
       <h2 id="signin-title">Operator sign-in</h2>
-      <p>Sign in with the admin key to review this request. The key is sent once; the browser keeps only a session cookie.</p>
+      <p>Sign in with the admin key to review this request. The key is sent once; the browser keeps only a session cookie, which lasts 30 minutes and covers only device approval.</p>
       {{if .SignInFailed}}<p class="error" role="alert">Murmur rejected this key.</p>{{end}}
       <form method="post" action="/operator/session">
         <input type="hidden" name="code" value="{{.Code}}">

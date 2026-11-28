@@ -21,16 +21,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// The dashboard signs an operator in once with the admin key and then uses
-// a session cookie. The browser never keeps the admin key.
+// The approval page signs an operator in once with the admin key and then
+// uses a session cookie. The browser never keeps the admin key.
+//
+// Browsers do not separate cookies by port, so any other server the operator
+// opens on the same host receives this cookie. The session is therefore
+// scoped to device approval: it authenticates only the routes in
+// operatorSessionRoute, and every admin route takes only the admin key.
 const (
 	operatorSessionCookie = "murmur_session"
-	// The CSRF cookie is readable by page scripts, which copy it into the
-	// X-Murmur-CSRF header. A cross-site page can neither read it nor set
-	// the header, so a forged request fails the check.
-	operatorCSRFCookie = "murmur_csrf"
+	// The CSRF token is rendered into the signed-in approval page, never set
+	// as a cookie. Page scripts send it in this header.
 	operatorCSRFHeader = "X-Murmur-CSRF"
-	operatorSessionTTL = 12 * time.Hour
+	operatorSessionTTL = 30 * time.Minute
 
 	// Sign-in attempts per source address, to slow guessing the admin key.
 	signInLimit  = 10
@@ -41,16 +44,35 @@ const (
 
 type operatorKey struct{}
 
-// operatorSignedIn reports whether the request carried a valid operator
-// session cookie and, for a state-changing method, a matching CSRF token.
-func operatorSignedIn(ctx context.Context) bool {
-	signedIn, _ := ctx.Value(operatorKey{}).(bool)
-	return signedIn
+// operatorSession is a valid session as the handlers see it.
+type operatorSession struct {
+	csrf string
 }
 
-// isAdminRequest accepts the admin key or a valid operator session.
-func isAdminRequest(r *http.Request, adminKey string) bool {
-	return matchesAdminKey(requestKey(r), adminKey) || operatorSignedIn(r.Context())
+// operatorSessionRoute reports whether the session cookie may authenticate
+// r. Every other route ignores the cookie.
+func operatorSessionRoute(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/approve":
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	case "/device/approve", "/device/deny":
+		return r.Method == http.MethodPost
+	case "/operator/session":
+		return r.Method == http.MethodDelete
+	}
+	return false
+}
+
+// operatorFromContext returns the request's operator session, if
+// OperatorSessions accepted one.
+func operatorFromContext(ctx context.Context) (operatorSession, bool) {
+	s, ok := ctx.Value(operatorKey{}).(operatorSession)
+	return s, ok
+}
+
+func operatorSignedIn(ctx context.Context) bool {
+	_, ok := operatorFromContext(ctx)
+	return ok
 }
 
 func randomToken() (string, error) {
@@ -70,6 +92,16 @@ func sessionIDHash(adminKey, id string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// sessionCSRFToken derives the session's CSRF token from its ID, so the
+// approval page can render it on every load while only its hash is stored.
+// Without the admin key, the session ID alone does not give the token.
+func sessionCSRFToken(adminKey, id string) string {
+	mac := hmac.New(sha256.New, []byte(adminKey))
+	mac.Write([]byte("murmur operator csrf\x00"))
+	mac.Write([]byte(id))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func safeMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
@@ -79,17 +111,16 @@ func validCSRF(token, csrfHash string) bool {
 		subtle.ConstantTimeCompare([]byte(hashKey(token)), []byte(csrfHash)) == 1
 }
 
-// OperatorSessions recognizes the dashboard session cookie and marks the
-// request as the operator's. It runs outside AuthMiddleware, which treats a
-// signed-in operator as the admin key. A request that sends a key header is
-// left to that key. A state-changing request that relies on the cookie must
-// carry the session's CSRF token, or it is refused with 403.
+// OperatorSessions recognizes the session cookie on the device approval
+// routes and marks the request as the operator's. A request that sends a
+// key header is left to that key. A state-changing request that relies on
+// the cookie must carry the session's CSRF token, or it is refused with 403.
 func OperatorSessions(pool keyLookup, adminKey string, next http.Handler) http.Handler {
 	if adminKey == "" || pool == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requestKey(r) != "" {
+		if requestKey(r) != "" || !operatorSessionRoute(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -110,13 +141,12 @@ func OperatorSessions(pool keyLookup, adminKey string, next http.Handler) http.H
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		// Signing in again does not use the old session, so it needs no token.
-		signIn := r.Method == http.MethodPost && r.URL.Path == "/operator/session"
-		if !safeMethod(r.Method) && !signIn && !validCSRF(r.Header.Get(operatorCSRFHeader), csrfHash) {
+		if !safeMethod(r.Method) && !validCSRF(r.Header.Get(operatorCSRFHeader), csrfHash) {
 			http.Error(w, "forbidden: missing or invalid "+operatorCSRFHeader+" header", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), operatorKey{}, true)))
+		session := operatorSession{csrf: sessionCSRFToken(adminKey, cookie.Value)}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), operatorKey{}, session)))
 	})
 }
 
@@ -212,12 +242,7 @@ func createOperatorSession(pool *pgxpool.Pool, adminKey string, limiter *claimLi
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		csrf, err := randomToken()
-		if err != nil {
-			log.Printf("operator session: generate csrf token: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
+		csrf := sessionCSRFToken(adminKey, id)
 		if _, err := pool.Exec(r.Context(), `DELETE FROM operator_sessions WHERE expires_at <= now()`); err != nil {
 			log.Printf("operator session: delete expired: %v", err)
 		}
@@ -230,7 +255,7 @@ func createOperatorSession(pool *pgxpool.Pool, adminKey string, limiter *claimLi
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		setOperatorCookies(w, r, id, csrf, int(operatorSessionTTL.Seconds()))
+		setOperatorCookie(w, r, id, int(operatorSessionTTL.Seconds()))
 		if form {
 			back(false)
 			return
@@ -256,19 +281,14 @@ func deleteOperatorSession(pool *pgxpool.Pool, adminKey string) http.HandlerFunc
 				return
 			}
 		}
-		setOperatorCookies(w, r, "", "", -1)
+		setOperatorCookie(w, r, "", -1)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func setOperatorCookies(w http.ResponseWriter, r *http.Request, id, csrf string, maxAge int) {
-	secure := r.TLS != nil
+func setOperatorCookie(w http.ResponseWriter, r *http.Request, id string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name: operatorSessionCookie, Value: id, Path: "/", MaxAge: maxAge,
-		HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name: operatorCSRFCookie, Value: csrf, Path: "/", MaxAge: maxAge,
-		Secure: secure, SameSite: http.SameSiteStrictMode,
+		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
 	})
 }

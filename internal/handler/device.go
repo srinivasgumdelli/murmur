@@ -298,8 +298,9 @@ var (
 	errDeviceRequestNotPending = errors.New("this device request was already approved, denied, or has expired")
 )
 
-// decideDevice approves or denies a pending request. It is an admin route:
-// the admin key, or an operator session with its CSRF token.
+// decideDevice approves or denies a pending request. It takes the admin key,
+// or an operator session with its CSRF token. AuthMiddleware passes these
+// routes through, so this checks the credential itself.
 func decideDevice(pool *pgxpool.Pool, adminKey string, approve bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -307,9 +308,9 @@ func decideDevice(pool *pgxpool.Pool, adminKey string, approve bool) http.Handle
 			http.Error(w, "device approval disabled (MURMUR_ADMIN_KEY not set)", http.StatusNotFound)
 			return
 		}
-		// AuthMiddleware marks the admin key or a signed-in operator as admin.
-		if !principalFromContext(r.Context()).admin {
-			if requestKey(r) == "" {
+		key := requestKey(r)
+		if !matchesAdminKey(key, adminKey) && (key != "" || !operatorSignedIn(r.Context())) {
+			if key == "" {
 				http.Error(w, "unauthorized: sign in as the operator", http.StatusUnauthorized)
 				return
 			}
@@ -403,7 +404,11 @@ func decideDevice(pool *pgxpool.Pool, adminKey string, approve bool) http.Handle
 // approvePage shows a sign-in form, a code form, or a pending request.
 func approvePage(pool *pgxpool.Pool, adminKey string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		page := ui.ApprovePage{Enabled: adminKey != "", SignedIn: adminKey != "" && operatorSignedIn(r.Context())}
+		session, signedIn := operatorFromContext(r.Context())
+		page := ui.ApprovePage{Enabled: adminKey != "", SignedIn: adminKey != "" && signedIn}
+		if page.SignedIn {
+			page.CSRFToken = session.csrf
+		}
 		rawCode := r.URL.Query().Get("code")
 		code, codeOK := normalizeUserCode(rawCode)
 		if codeOK {

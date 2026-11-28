@@ -1,17 +1,12 @@
 "use strict";
 
 // The session cookie is HttpOnly. State-changing requests prove they come
-// from this origin by copying the readable CSRF cookie into a header.
-function csrfToken() {
-  for (const part of document.cookie.split(";")) {
-    const [name, ...value] = part.trim().split("=");
-    if (name === "murmur_csrf") return value.join("=");
-  }
-  return "";
-}
+// from this page by sending the CSRF token the server rendered into it. The
+// token is never stored in a cookie.
+const csrfToken = document.getElementById("approve")?.dataset.csrf || "";
 
 async function send(method, path, body) {
-  const options = { method, cache: "no-store", redirect: "error", headers: { "X-Murmur-CSRF": csrfToken() } };
+  const options = { method, cache: "no-store", redirect: "error", headers: { "X-Murmur-CSRF": csrfToken } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
