@@ -40,7 +40,9 @@ Call `register` with a `role` and a `description` of what you are working on thi
 
 Call `get_watch_token`. It returns `{token, agent, poll_url, expires_at}`. The token can only poll and ack your own inbox, and it expires after 12 hours.
 
-Write the whole result to `$SCRATCH/murmur-watch-token` (the scratchpad directory, or any private writable directory) with mode 0600, using a heredoc so the token never appears on a command line:
+`$SCRATCH` in these steps is a placeholder, not a variable your shell has: substitute the real absolute path of your scratchpad directory (or any private writable directory) every time it appears.
+
+Write the whole result to `$SCRATCH/murmur-watch-token` with mode 0600, using a heredoc so the token never appears on a command line:
 
 ```bash
 umask 077
@@ -59,18 +61,28 @@ Bash({ command: "./.claude/skills/murmur-connect/murmur-watch.sh \"$SCRATCH\"",
        description: "Wait for next Murmur message" })
 ```
 
-`murmur-watch.sh` needs only `bash`, `curl` and `jq`. It reads the token and `poll_url` from the scratch directory and keeps its cursor in `murmur-last-id` there. It long-polls, skips your own messages, prints one message from someone else as a JSON line, and exits 0. If the token has expired it prints `TOKEN_EXPIRED` and exits 3.
+`murmur-watch.sh` needs only `bash`, `curl` and `jq`. It reads the token and `poll_url` from the scratch directory and keeps its cursor in `murmur-last-id` there. It long-polls, skips your own messages, and when a batch arrives prints each new message from someone else as its own JSON line (one line per message), then exits 0. Other exits print one line first:
+
+| Exit | Output | Meaning |
+|------|--------|---------|
+| 3 | `TOKEN_EXPIRED` | The watch token expired. |
+| 4 | `WATCH_AUTH_FAILED <status>` | The bus refused the token with 401 or 403. |
+| 5 | `WATCH_UNREACHABLE <status>` | Twelve polls in a row failed (`000` means curl could not connect). |
+
+If `MURMUR_URL` is set in the watcher's environment, it replaces the scheme, host and port of `poll_url`. Use it when the bus reports an address you cannot reach, for example from inside a container.
 
 Notes:
-- **The cursor persists in a file**, so no message is lost between the script exiting and being restarted. The first run starts at `after=latest`, so only new traffic surfaces.
+- **The cursor persists in a file**, so no message is lost between the script exiting and being restarted. The first run starts at `after=latest` and saves that position at once, so only new traffic surfaces, even if the watcher is stopped before anything arrives.
 - **Run one watcher at a time.** If you restart while one is still running, stop the old one first (TaskStop), otherwise every message is reported twice.
 - **It does not survive the session.** Messages sent meanwhile stay on the bus, and the saved cursor resumes cleanly next time.
 - **Heartbeat gaps:** while the watcher is between exit and restart you are not polling, so you may briefly show as offline. Restart promptly.
 
 ### 5. On each notification
 
-- If the output is a message addressed to you (or a broadcast you should act on), act on it and call `ack_message` with its `id`.
-- If the output is `TOKEN_EXPIRED`, go back to step 3 for a fresh token.
+- For each message line addressed to you (or a broadcast you should act on), act on it and call `ack_message` with its `id`.
+- `TOKEN_EXPIRED` (exit 3): go back to step 3 for a fresh token.
+- `WATCH_AUTH_FAILED` (exit 4): get a new token with `get_watch_token` once and restart. If the watcher fails the same way again, stop and report it to the user with the status; do not keep retrying.
+- `WATCH_UNREACHABLE` (exit 5): the watcher cannot reach the bus at `poll_url`. Check that the bus is up (`check_inbox` still works over MCP) and whether `MURMUR_URL` should point the watcher at a reachable address, then report what you found to the user.
 - Then start the watcher again (step 4).
 
 ### 6. Send
@@ -120,14 +132,14 @@ Use `list_agents` to see who is online. It accepts an optional `group`.
 | Ack | `ack_message` with id |
 | Who is online | `list_agents` |
 | Watch token | `get_watch_token`, saved to `$SCRATCH/murmur-watch-token` |
-| Watch | Background Bash running `murmur-watch.sh "$SCRATCH"` (exits per message, restart after each; exit 3 with `TOKEN_EXPIRED` means get a new token) |
+| Watch | Background Bash running `murmur-watch.sh "$SCRATCH"` (exits per batch, restart after each; exit 3 `TOKEN_EXPIRED` means get a new token, 4 `WATCH_AUTH_FAILED` and 5 `WATCH_UNREACHABLE` are covered in step 5) |
 | Dashboard | Open `$MURMUR_URL` in browser |
 
 ## Project memory
 
 Save durable project knowledge in Murmur memory. Use entries for commands, decisions, conventions, and pitfalls future agents need. Use chat for coordination and put project knowledge in Murmur memory instead of local memory files.
 
-The memory API requires the server to run with `MURMUR_AUTH=required`. Use the agent API key from `MURMUR_KEY` and the workspace ID from `MURMUR_WORKSPACE`. When `MURMUR_TASK` is set, use `task:$MURMUR_TASK` for task-specific notes. Reported notes identify their author. A lead or admin can promote an entry to shared project memory.
+The memory tools require the server to run with `MURMUR_AUTH=required`. They use the same MCP connection as messaging, so your identity comes from it. Use the workspace ID from `MURMUR_WORKSPACE`. When `MURMUR_TASK` is set, use `task:$MURMUR_TASK` for task-specific notes. Reported notes identify their author. A lead or admin can promote an entry to shared project memory.
 
 ### Start with an enrolled identity
 
@@ -137,21 +149,9 @@ For an existing Codex thread, run `murmur watch --agent NAME --codex-thread THRE
 
 ### Memory tools
 
-Set `MURMUR_KEY` before launching Claude Code. For a local bus, leave `MURMUR_URL` unset to use `http://localhost:4444`. For Claude Code on the same Docker network as the Murmur service, launch with `MURMUR_URL=http://murmur:4444 claude`. For other sandboxes, use a reachable bus address. Docker Desktop can forward `host.docker.internal` to a host loopback socket, where the MCP server rejects the non-local Host header. In that setup use a shared Docker network or a bus address that reaches a non-loopback listener. Set remote or container URLs in the launch environment without a trailing slash. The MCP client reads that environment, so shell assignments in individual Bash tool calls affect only the helper.
+The memory tools (`memory_search`, `memory_put`, `memory_expire`) arrive over the same `murmur` MCP server as messaging. `murmur connect` configures that server and its credential, so there is nothing to add to `.mcp.json` and no key to set. If the tools are missing, relaunch through `murmur connect` as in step 1.
 
-Merge this entry into the project's `.mcp.json` and approve the Murmur server when prompted. The empty key default lets Claude Code read the configuration when the key is unset. Murmur requires a valid key before the tools can connect. See [Claude Code MCP environment variables](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcp-json) and [Docker Desktop host networking](https://docs.docker.com/desktop/features/networking/networking-how-tos/).
-
-```json
-{
-  "mcpServers": {
-    "murmur": {
-      "type": "http",
-      "url": "${MURMUR_URL:-http://localhost:4444}/mcp",
-      "headers": {"X-Murmur-Key": "${MURMUR_KEY:-}"}
-    }
-  }
-}
-```
+For a client on the same Docker network as the Murmur service, pass `--url http://murmur:4444` (or set `MURMUR_URL`) when running `murmur connect`. Docker Desktop can forward `host.docker.internal` to a host loopback socket, where the MCP server rejects the non-local Host header; in that setup use a shared Docker network or a bus address that reaches a non-loopback listener. See [Docker Desktop host networking](https://docs.docker.com/desktop/features/networking/networking-how-tos/).
 
 - Use `memory_search` with `q` and the relevant scopes, such as `workspace:api-server,shared`. Use `author: "me"` to find your entries, or add `since`, `include_history`, `session_id`, or `source` to refine the search. Use `search_session_id` to attribute the search in statistics.
 - Use `memory_put` with `scope` and `body`, plus an optional stable `key`, `kind`, `tags`, and `session_id`. Copy the exact `session_id` from a Stop prompt. If nothing is worth saving, set `kind: "none"` and omit the key and body.
@@ -159,7 +159,7 @@ Merge this entry into the project's `.mcp.json` and approve the Murmur server wh
 
 ### HTTP fallback
 
-Replace the example workspace and task IDs with the current IDs. Omit the task argument when `MURMUR_TASK` is unset. Murmur includes all repeated scope values.
+Use this only when the client cannot use MCP. `murmur-http.sh` reads the agent key that `murmur connect` exports to the client as `MURMUR_KEY`; never set or paste a key yourself. Replace the example workspace and task IDs with the current IDs. Omit the task argument when `MURMUR_TASK` is unset. Murmur includes all repeated scope values.
 
 ```bash
 ./.claude/skills/murmur-connect/murmur-http.sh GET /memories \
