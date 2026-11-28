@@ -186,7 +186,9 @@ type bearerChallengeWriter struct {
 func (w *bearerChallengeWriter) WriteHeader(status int) {
 	if !w.wroteHeader {
 		w.wroteHeader = true
-		if status == http.StatusUnauthorized {
+		// A handler that wrote its own challenge, such as invalid_token
+		// for an expired OAuth token, keeps it.
+		if status == http.StatusUnauthorized && w.Header().Get("WWW-Authenticate") == "" {
 			w.Header().Set("WWW-Authenticate", w.challenge)
 		}
 	}

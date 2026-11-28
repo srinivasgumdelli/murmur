@@ -9,14 +9,17 @@ import (
 	"time"
 )
 
-//go:embed index.html dashboard.css dashboard.js approve.html approve.js
+//go:embed index.html dashboard.css dashboard.js approve.html approve.js consent.html consent.js
 var content embed.FS
 
 const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
 // html/template escapes every value, so attacker-supplied request fields
 // (description, prefix) render as text.
-var approveTemplate = template.Must(template.ParseFS(content, "approve.html"))
+var (
+	approveTemplate = template.Must(template.ParseFS(content, "approve.html"))
+	consentTemplate = template.Must(template.ParseFS(content, "consent.html"))
+)
 
 func Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +33,8 @@ func Handler() http.HandlerFunc {
 			filename, contentType = "dashboard.js", "text/javascript; charset=utf-8"
 		case "/approve.js":
 			filename, contentType = "approve.js", "text/javascript; charset=utf-8"
+		case "/consent.js":
+			filename, contentType = "consent.js", "text/javascript; charset=utf-8"
 		default:
 			http.NotFound(w, r)
 			return
@@ -86,9 +91,55 @@ func FormatExpiry(expiresAt, now time.Time) (at, in string) {
 // RenderApprove writes the approval page. The page must not be framed or
 // cached, and its URL can carry a code, so it sends no referrer.
 func RenderApprove(w http.ResponseWriter, status int, page ApprovePage) {
+	render(w, status, approveTemplate, page)
+}
+
+// ConsentPage is what the OAuth consent page shows.
+type ConsentPage struct {
+	// Enabled is false when the bus doesn't offer OAuth login.
+	Enabled      bool
+	SignedIn     bool
+	SignInFailed bool
+	CSRFToken    string
+	// RequestID is the validated request to carry through sign-in.
+	RequestID string
+	// Error explains why an authorization request can't continue. It is
+	// shown instead of everything else.
+	Error string
+	// Notice explains why a request ID shows no request.
+	Notice  string
+	Request *OAuthRequest
+}
+
+// OAuthRequest is a pending OAuth login as the operator reviews it.
+type OAuthRequest struct {
+	ID          string
+	ClientName  string
+	ClientID    string
+	RedirectURI string
+	Source      string
+	StartedAt   string
+	ExpiresAt   string
+	ExpiresIn   string
+	// AgentName is the name the login will act as: the suggestion, or the
+	// name the operator checked.
+	AgentName string
+	// NameStatus is "new", "existing" or "refused".
+	NameStatus string
+	// NameNotice explains a refused name.
+	NameNotice string
+}
+
+// RenderConsent writes the OAuth consent page, with the same headers as the
+// approval page.
+func RenderConsent(w http.ResponseWriter, status int, page ConsentPage) {
+	render(w, status, consentTemplate, page)
+}
+
+func render(w http.ResponseWriter, status int, tmpl *template.Template, page any) {
 	var buf bytes.Buffer
-	if err := approveTemplate.Execute(&buf, page); err != nil {
-		log.Printf("render approval page: %v", err)
+	if err := tmpl.Execute(&buf, page); err != nil {
+		log.Printf("render %s: %v", tmpl.Name(), err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
