@@ -25,6 +25,17 @@ func profilePath(dir, base, agent string) (string, error) {
 	return filepath.Join(dir, fmt.Sprintf("%x.key", sum)), nil
 }
 
+// machinePath locates the machine credential for a bus. It sits beside the
+// agent profiles, so it gets the same directory and file checks.
+func machinePath(dir, base string) (string, error) {
+	path, err := profilePath(dir, base, "")
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(base + "\x00machine"))
+	return filepath.Join(filepath.Dir(path), fmt.Sprintf("%x.machine", sum)), nil
+}
+
 func readKey(path string) (string, error) {
 	if err := checkProfileDir(filepath.Dir(path)); err != nil {
 		return "", err
@@ -107,9 +118,12 @@ func loadCredential(ctx context.Context, c *client, o options, allowEnroll bool)
 		}
 		o.enrollmentURL = enrollmentURL
 	}
-	if !allowEnroll || (admin == "" && o.enrollmentURL == "") {
+	if !allowEnroll {
 		return "", fmt.Errorf("no saved credential for %q; enroll from a trusted launcher or supply its MURMUR_KEY", o.agent)
 	}
+	// Without an admin key or private enrollment, claim the name with this
+	// machine's credential, approving the machine first if it has none.
+	useMachine := admin == "" && o.enrollmentURL == ""
 	unlock, err := prepareProfile(path)
 	if errors.Is(err, syscall.EROFS) {
 		// connect mounts the profile read-only. An earlier enrollment that
@@ -126,6 +140,9 @@ func loadCredential(ctx context.Context, c *client, o options, allowEnroll bool)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", err
+	}
+	if useMachine {
+		return claimWithMachine(ctx, c, o, path)
 	}
 	if o.enrollmentURL != "" {
 		key, err := enrollOnDocker(ctx, c, o, path)
