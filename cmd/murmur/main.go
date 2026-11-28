@@ -205,7 +205,7 @@ func run() error {
 	handler.InstallMachineCredentialRoutes(mux, pool, adminKey)
 	handler.InstallOperatorSessionRoutes(mux, pool, adminKey)
 	handler.InstallDeviceRoutes(mux, pool, adminKey)
-	handler.InstallOAuthRoutes(mux, pool)
+	handler.InstallOAuthRoutes(mux, pool, authMode, adminKey)
 	mux.HandleFunc("GET /identity", handler.Identity(authMode))
 	mux.HandleFunc("/health", handler.Health(pool, startTime, memoryCheck, func() int { return int(enrollmentPort.Load()) }))
 	handler.InstallMemoryRoutes(mux, memoryService, authMode)

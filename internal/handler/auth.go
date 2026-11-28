@@ -240,7 +240,7 @@ type keyLookup interface {
 func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A 401 from /mcp points MCP clients at the OAuth metadata.
-		w = withBearerChallenge(w, r)
+		w = withBearerChallenge(w, r, authMode, adminKey)
 		key := requestKey(r)
 		// The machine claim route checks its own credential.
 		if r.Method == http.MethodPost && r.URL.Path == "/enroll" {
