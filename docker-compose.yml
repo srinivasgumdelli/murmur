@@ -11,6 +11,9 @@ services:
       - MURMUR_DOCKER_ENROLL_ADDR=${MURMUR_DOCKER_ENROLL_ADDR:-murmur:4445}
       - MURMUR_AUTH=${MURMUR_AUTH:-off}
       - MURMUR_ADMIN_KEY=${MURMUR_ADMIN_KEY:-}
+      # The URL agents and operators reach the bus at, when it differs from
+      # the address requests arrive on (for example behind a proxy).
+      - MURMUR_PUBLIC_URL=${MURMUR_PUBLIC_URL:-}
       - MURMUR_MEMORY_STORE=${MURMUR_MEMORY_STORE:-postgres}
       - MURMUR_MEMORY_DB=${MURMUR_MEMORY_DB:-/home/nonroot/murmur-memory.db}
       - MURMUR_MEMORY_TTL_DAYS=${MURMUR_MEMORY_TTL_DAYS:-90}

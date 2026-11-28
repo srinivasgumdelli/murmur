@@ -54,6 +54,10 @@ func main() {
 		if child, ok := err.(*exec.ExitError); ok && child.ExitCode() > 0 {
 			os.Exit(child.ExitCode())
 		}
+		var exit *connect.ExitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.Code)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -70,6 +74,14 @@ func run() error {
 	adminKey := getenv("MURMUR_ADMIN_KEY", "")
 	authMode := getenv("MURMUR_AUTH", "off")
 	messageTTL := getenv("MURMUR_MESSAGE_TTL", "")
+	publicURL := ""
+	if raw := os.Getenv("MURMUR_PUBLIC_URL"); raw != "" {
+		parsed, err := handler.ParsePublicURL(raw)
+		if err != nil {
+			return err
+		}
+		publicURL = parsed
+	}
 	enrollmentMode := os.Getenv("MURMUR_DOCKER_SELF_ENROLL")
 	switch enrollmentMode {
 	case "", "0", "1", "auto":
@@ -190,10 +202,14 @@ func run() error {
 	mux.HandleFunc("/agents/", handler.Agents(pool))
 	mux.HandleFunc("/agents", handler.Agents(pool))
 	mux.HandleFunc("/keys", handler.Keys(pool, adminKey))
+	handler.InstallMachineCredentialRoutes(mux, pool, adminKey)
+	handler.InstallOperatorSessionRoutes(mux, pool, adminKey)
+	handler.InstallDeviceRoutes(mux, pool, adminKey)
 	mux.HandleFunc("GET /identity", handler.Identity(authMode))
 	mux.HandleFunc("/health", handler.Health(pool, startTime, memoryCheck, func() int { return int(enrollmentPort.Load()) }))
 	handler.InstallMemoryRoutes(mux, memoryService, authMode)
-	mux.Handle("/mcp", handler.MemoryMCP(memoryService, authMode))
+	// /mcp carries the messaging tools, and the memory tools when memory is on.
+	mux.Handle("/mcp", handler.MCP(pool, memoryService, authMode))
 	// The bus URL itself is the onboarding entry point: agents and curl get
 	// connection instructions, browsers get the dashboard.
 	connectInfo := handler.ConnectInfo(authMode, func() int { return int(enrollmentPort.Load()) })
@@ -210,7 +226,9 @@ func run() error {
 		dashboard(w, r)
 	})
 
-	srv := handler.AuthMiddleware(pool, authMode, adminKey, mux)
+	// Operator sessions wrap the auth middleware. The session cookie only
+	// reaches the device approval routes, which check it themselves.
+	srv := handler.WithPublicURL(publicURL, handler.OperatorSessions(pool, adminKey, handler.AuthMiddleware(pool, authMode, adminKey, mux)))
 	if authMode != "" && authMode != "off" {
 		log.Printf("auth mode: %s", authMode)
 	}

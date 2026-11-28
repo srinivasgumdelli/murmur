@@ -90,6 +90,47 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS memory_lead BOOLEAN NOT NULL DEFAULT
 -- Set for names claimed on the unauthenticated private enrollment listener.
 -- Admin key issuance and lead promotion require explicit confirmation for them.
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS self_enrolled BOOLEAN NOT NULL DEFAULT false;
+-- A machine credential lets one machine claim new names under its prefix.
+-- Only the SHA-256 of the secret is stored, as for api_keys.
+CREATE TABLE IF NOT EXISTS machine_credentials (
+    id           BIGSERIAL PRIMARY KEY,
+    secret_hash  TEXT NOT NULL UNIQUE,
+    prefix       TEXT NOT NULL,
+    description  TEXT NOT NULL,
+    created_by   TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ
+);
+-- Records which machine credential claimed a self-enrolled name.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS enrolled_by BIGINT REFERENCES machine_credentials(id);
+CREATE INDEX IF NOT EXISTS idx_agents_enrolled_by ON agents (enrolled_by);
+-- A device request asks an operator to approve a new machine credential.
+-- Only the SHA-256 of the device code is stored. Approval creates the
+-- credential with an unusable secret hash; the real secret is minted and
+-- returned once, when the device exchanges its code.
+CREATE TABLE IF NOT EXISTS device_requests (
+    device_code_hash TEXT PRIMARY KEY,
+    user_code        TEXT NOT NULL UNIQUE,
+    description      TEXT NOT NULL,
+    requested_prefix TEXT NOT NULL,
+    source           TEXT NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at       TIMESTAMPTZ NOT NULL,
+    last_polled_at   TIMESTAMPTZ,
+    approved_at      TIMESTAMPTZ,
+    denied_at        TIMESTAMPTZ,
+    exchanged_at     TIMESTAMPTZ,
+    credential_id    BIGINT REFERENCES machine_credentials(id)
+);
+-- A dashboard operator session. id_hash is an HMAC of the session ID keyed
+-- with the admin key, so rotating the admin key ends every session.
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    id_hash    TEXT PRIMARY KEY,
+    csrf_hash  TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
 CREATE TABLE IF NOT EXISTS murmur_schema_migrations (name TEXT PRIMARY KEY);
 DO $$
 BEGIN
@@ -110,6 +151,15 @@ BEGIN
 END;
 $$;
 CREATE INDEX IF NOT EXISTS idx_messages_to ON messages ("to");
+-- Watch tokens let a background watcher poll and ack one agent's inbox.
+CREATE TABLE IF NOT EXISTS watch_tokens (
+    token_hash TEXT PRIMARY KEY,
+    agent TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_watch_tokens_agent ON watch_tokens (agent);
 `
 
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {

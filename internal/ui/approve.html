@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Approve a machine · Murmur</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/approve.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame masthead-row">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">M</span><span>Murmur</span></a>
+      {{if .SignedIn}}<div class="header-actions"><span class="status" data-state="ok">Operator</span><button id="sign-out" class="button button-dark" type="button">Sign out</button></div>{{end}}
+    </div>
+  </header>
+  <main id="approve" class="frame narrow" data-csrf="{{.CSRFToken}}">
+    <div class="page-title">
+      <div>
+        <h1>Approve a machine</h1>
+        <p>A machine running <code>murmur connect</code> asks for a credential that lets it claim agent names under a prefix.</p>
+      </div>
+    </div>
+
+    {{if not .Enabled}}
+    <section class="surface approve-card"><p>Device approval is disabled because <code>MURMUR_ADMIN_KEY</code> is not set.</p></section>
+    {{else if not .SignedIn}}
+    <section class="surface approve-card" aria-labelledby="signin-title">
+      <h2 id="signin-title">Operator sign-in</h2>
+      <p>Sign in with the admin key to review this request. The key is sent once; the browser keeps only a session cookie, which lasts 30 minutes and covers only device approval.</p>
+      {{if .SignInFailed}}<p class="error" role="alert">Murmur rejected this key.</p>{{end}}
+      <form method="post" action="/operator/session">
+        <input type="hidden" name="code" value="{{.Code}}">
+        <label for="admin-key">Admin key</label>
+        <div class="form-row">
+          <input id="admin-key" name="admin_key" type="password" autocomplete="off" spellcheck="false" required>
+          <button class="button button-primary" type="submit">Sign in</button>
+        </div>
+      </form>
+    </section>
+    {{else}}
+    {{with .Request}}
+    <section id="request" class="surface approve-card" aria-labelledby="request-title" data-code="{{.UserCode}}">
+      <h2 id="request-title">Request {{.UserCode}}</h2>
+      <p class="warning">Approve only a request you started yourself. Check that the description and source address match that machine.</p>
+      <dl class="details">
+        <dt>Description</dt><dd>{{.Description}}</dd>
+        <dt>Source address</dt><dd>{{.Source}}</dd>
+        <dt>Expires</dt><dd>{{.ExpiresAt}} ({{.ExpiresIn}})</dd>
+      </dl>
+      <form id="decision" method="post" action="/approve">
+        <label for="prefix">Agent name prefix</label>
+        <p class="hint">The machine may claim unused names that start with this prefix. Requested: <code>{{.Prefix}}</code></p>
+        <div class="form-row">
+          <input id="prefix" name="prefix" value="{{.Prefix}}" autocomplete="off" spellcheck="false" required>
+        </div>
+        <label for="approve-key">Admin key</label>
+        <p class="hint">Approving mints a credential, so it needs the admin key again. Denying does not.</p>
+        <div class="form-row">
+          <input id="approve-key" type="password" autocomplete="off" spellcheck="false" required>
+          <button id="approve-button" class="button button-primary" type="button">Approve</button>
+          <button id="deny" class="button" type="button">Deny</button>
+        </div>
+      </form>
+      <p id="result" role="status" hidden></p>
+      <p id="error" class="error" role="alert" hidden></p>
+    </section>
+    {{else}}
+    <section class="surface approve-card" aria-labelledby="code-title">
+      <h2 id="code-title">Enter the code</h2>
+      <p>Enter the code that <code>murmur connect</code> printed on the new machine.</p>
+      {{if $.Notice}}<p class="error" role="alert">{{$.Notice}}</p>{{end}}
+      <form method="get" action="/approve">
+        <label for="code">Code</label>
+        <div class="form-row">
+          <input id="code" name="code" value="{{$.Code}}" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false" required>
+          <button class="button button-primary" type="submit">Continue</button>
+        </div>
+      </form>
+    </section>
+    {{end}}
+    {{end}}
+  </main>
+</body>
+</html>

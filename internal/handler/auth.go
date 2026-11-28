@@ -137,7 +137,12 @@ func issueKey(ctx context.Context, pool *pgxpool.Pool, req createKeyRequest, key
 			if _, err := tx.Exec(ctx, `DELETE FROM api_keys WHERE agent = $1`, req.Agent); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE agents SET self_enrolled = false, role = 'coding-agent', description = NULL,
+			if _, err := tx.Exec(ctx, `DELETE FROM watch_tokens WHERE agent = $1`, req.Agent); err != nil {
+				return err
+			}
+			// The name now belongs to the operator, so revoking the machine
+			// that claimed it must no longer revoke it.
+			if _, err := tx.Exec(ctx, `UPDATE agents SET self_enrolled = false, enrolled_by = NULL, role = 'coding-agent', description = NULL,
 				capabilities = '{}', groups = '{}', memory_lead = false WHERE name = $1`, req.Agent); err != nil {
 				return err
 			}
@@ -163,15 +168,25 @@ type principal struct {
 	// keyHash identifies the agent key for long-lived requests, which
 	// recheck it so a revoked key (reclaim or delete) loses access.
 	keyHash string
+	// watchTokenHash is set instead of keyHash when the request used a watch
+	// token. Such a principal reaches only the poll and ack routes.
+	watchTokenHash string
 }
 
 var errKeyRevoked = errors.New("agent key was revoked")
 
-// keyRevoked reports whether the request's agent key no longer exists.
-// Admin and unauthenticated principals carry no key hash and never count as
-// revoked. A lookup error is returned separately, so callers can treat a
+// keyRevoked reports whether the request's agent key, or its watch token, no
+// longer exists. Admin and unauthenticated principals carry no key hash and
+// never count as revoked. A lookup error is returned separately, so callers can treat a
 // transient database failure as an error rather than as a logout.
 func keyRevoked(ctx context.Context, pool keyLookup, p principal) (bool, error) {
+	if p.watchTokenHash != "" && pool != nil {
+		var valid bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM watch_tokens WHERE token_hash = $1)`, p.watchTokenHash).Scan(&valid); err != nil {
+			return false, err
+		}
+		return !valid, nil
+	}
 	if p.keyHash == "" || pool == nil {
 		return false, nil
 	}
@@ -224,13 +239,37 @@ type keyLookup interface {
 
 func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := requestKey(r)
+		// The machine claim route checks its own credential.
+		if r.Method == http.MethodPost && r.URL.Path == "/enroll" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// A machine secret only claims names. Refuse it everywhere else, even
+		// where a request without a key would be allowed.
+		if strings.HasPrefix(key, machineSecretPrefix) && pool != nil {
+			machine, err := isMachineSecret(r.Context(), pool, key)
+			if err != nil {
+				log.Printf("auth: look up machine credential: %v", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if machine {
+				http.Error(w, "unauthorized: a machine credential only enrolls agents with POST /enroll", http.StatusUnauthorized)
+				return
+			}
+		}
+
 		switch r.URL.Path {
-		case "/health", "/", "/connect", "/dashboard.css", "/dashboard.js":
+		case "/health", "/", "/connect", "/dashboard.css", "/dashboard.js", "/approve.js",
+			// These check their own credentials: the approval page shows a
+			// sign-in form, approval takes the admin key or an operator
+			// session, and device codes are requested before any exists.
+			"/approve", "/operator/session", "/device/code", "/device/token", "/device/approve", "/device/deny":
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		key := requestKey(r)
 		identityRoute := r.URL.Path == "/identity"
 		if !identityRoute && (authMode == "" || authMode == "off") {
 			// Chat remains open. The configured admin key can still manage
@@ -254,6 +293,13 @@ func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.
 			).Scan(&p.agent, &p.lead)
 			if errors.Is(err, pgx.ErrNoRows) {
 				p = principal{}
+				watch, ok, handled := authenticateWatchToken(w, r, pool, key)
+				if handled {
+					return
+				}
+				if ok {
+					p = watch
+				}
 			} else if err == nil {
 				p.keyHash = hashKey(key)
 			} else {

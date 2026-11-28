@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestLauncherReusesCredentialAndKeepsAdminOutOfChild(t *testing.T) {
@@ -376,5 +378,90 @@ func TestRefusedPrivateClaimFallsBackToAdminEnrollment(t *testing.T) {
 	key, err := loadCredential(context.Background(), c, o, true)
 	if err != nil || key != "issued-key" || keyCalls.Load() != 1 {
 		t.Fatalf("admin fallback = (%q, %v) with %d /keys calls", key, err, keyCalls.Load())
+	}
+}
+
+func writeToken(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token.json")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestWatchTokenFilePollsWithoutSavedCredential(t *testing.T) {
+	var polls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/watch/poll" || r.Header.Get("X-Murmur-Key") != "wt-secret" || r.URL.Query().Get("agent") != "pilot" {
+			t.Errorf("unexpected poll %s key=%q", r.URL.String(), r.Header.Get("X-Murmur-Key"))
+		}
+		if polls.Add(1) == 1 {
+			if r.URL.Query().Get("after") != "latest" {
+				t.Error("first poll must start at latest")
+			}
+			fmt.Fprint(w, `{"last_id":4,"messages":[]}`)
+			return
+		}
+		fmt.Fprint(w, `{"last_id":5,"messages":[{"id":5,"sender":"host","message":"hi"}]}`)
+	}))
+	defer server.Close()
+	file := writeToken(t, `{"token":"wt-secret","agent":"pilot","poll_url":"`+server.URL+`/watch/poll","expires_at":"2099-01-01T00:00:00Z"}`)
+	// Isolated profile dir proves no saved credential is needed.
+	t.Setenv("MURMUR_PROFILE_DIR", t.TempDir())
+	t.Setenv("MURMUR_AGENT", "")
+	r, w, _ := os.Pipe()
+	stdout := os.Stdout
+	os.Stdout = w
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, []string{"watch", "--token-file", file}) }()
+	buf := make([]byte, 4096)
+	n, _ := r.Read(buf)
+	cancel()
+	<-done
+	os.Stdout = stdout
+	if !strings.Contains(string(buf[:n]), `"id":5`) {
+		t.Fatalf("message not delivered: %q", buf[:n])
+	}
+}
+
+func TestWatchTokenFileRelativePollURLUsesBase(t *testing.T) {
+	got := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case got <- r.URL.Path:
+		default:
+		}
+		http.Error(w, `{"error":"nope"}`, http.StatusForbidden)
+	}))
+	defer server.Close()
+	file := writeToken(t, `{"token":"t","agent":"pilot","poll_url":"/watch/poll"}`)
+	err := Run(t.Context(), []string{"watch", "--url", server.URL, "--token-file", file})
+	if err == nil || <-got != "/watch/poll" {
+		t.Fatalf("expected a refused poll at the base URL, got %v", err)
+	}
+}
+
+func TestWatchTokenFileAgentMismatch(t *testing.T) {
+	file := writeToken(t, `{"token":"t","agent":"pilot","poll_url":"http://127.0.0.1:1/x"}`)
+	err := Run(t.Context(), []string{"watch", "--agent", "other", "--token-file", file})
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("expected agent mismatch, got %v", err)
+	}
+}
+
+func TestWatchTokenFileExpiredExitsThree(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":"watch_token_expired"}`)
+	}))
+	defer server.Close()
+	file := writeToken(t, `{"token":"t","agent":"pilot","poll_url":"`+server.URL+`/watch/poll"}`)
+	err := Run(t.Context(), []string{"watch", "--token-file", file})
+	var exit *ExitError
+	if !errors.As(err, &exit) || exit.Code != 3 {
+		t.Fatalf("expected exit 3, got %v", err)
 	}
 }

@@ -1,12 +1,22 @@
 package ui
 
 import (
+	"bytes"
 	"embed"
+	"html/template"
+	"log"
 	"net/http"
+	"time"
 )
 
-//go:embed index.html dashboard.css dashboard.js
+//go:embed index.html dashboard.css dashboard.js approve.html approve.js
 var content embed.FS
+
+const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+// html/template escapes every value, so attacker-supplied request fields
+// (description, prefix) render as text.
+var approveTemplate = template.Must(template.ParseFS(content, "approve.html"))
 
 func Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -18,6 +28,8 @@ func Handler() http.HandlerFunc {
 			filename, contentType = "dashboard.css", "text/css; charset=utf-8"
 		case "/dashboard.js":
 			filename, contentType = "dashboard.js", "text/javascript; charset=utf-8"
+		case "/approve.js":
+			filename, contentType = "approve.js", "text/javascript; charset=utf-8"
 		default:
 			http.NotFound(w, r)
 			return
@@ -30,8 +42,61 @@ func Handler() http.HandlerFunc {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		data, _ := content.ReadFile(filename)
 		_, _ = w.Write(data)
 	}
+}
+
+// ApprovePage is what the device approval page shows.
+type ApprovePage struct {
+	// Enabled is false when the bus has no admin key, so nobody can approve.
+	Enabled      bool
+	SignedIn     bool
+	SignInFailed bool
+	// CSRFToken is the session's token, rendered for the page script to
+	// send with approve, deny and sign-out.
+	CSRFToken string
+	// Code is the validated code to prefill or carry through sign-in.
+	Code string
+	// Notice explains why a code shows no request.
+	Notice  string
+	Request *DeviceRequest
+}
+
+// DeviceRequest is a pending request as the operator reviews it.
+type DeviceRequest struct {
+	UserCode    string
+	Description string
+	Source      string
+	Prefix      string
+	ExpiresAt   string
+	ExpiresIn   string
+}
+
+// FormatExpiry describes when a request expires, relative to now.
+func FormatExpiry(expiresAt, now time.Time) (at, in string) {
+	left := expiresAt.Sub(now).Round(time.Second)
+	if left < 0 {
+		left = 0
+	}
+	return expiresAt.UTC().Format("2006-01-02 15:04:05 UTC"), "in " + left.String()
+}
+
+// RenderApprove writes the approval page. The page must not be framed or
+// cached, and its URL can carry a code, so it sends no referrer.
+func RenderApprove(w http.ResponseWriter, status int, page ApprovePage) {
+	var buf bytes.Buffer
+	if err := approveTemplate.Execute(&buf, page); err != nil {
+		log.Printf("render approval page: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
 }

@@ -49,8 +49,7 @@ func Poll(pool DB, notifier *Notifier) http.HandlerFunc {
 		}
 
 		// Update agent heartbeat
-		_, _ = pool.Exec(r.Context(),
-			`UPDATE agents SET status = 'online', last_seen = now() WHERE name = $1`, agent)
+		markOnline(r.Context(), pool, agent)
 
 		if tail {
 			if err := pool.QueryRow(r.Context(),
@@ -95,8 +94,7 @@ func Poll(pool DB, notifier *Notifier) http.HandlerFunc {
 		}
 
 		// Refresh heartbeat after wait
-		_, _ = pool.Exec(r.Context(),
-			`UPDATE agents SET status = 'online', last_seen = now() WHERE name = $1`, agent)
+		markOnline(r.Context(), pool, agent)
 
 		// Check again after wakeup
 		msgs, lastID, err = fetchPollMessages(r.Context(), pool, agent, after)
@@ -112,6 +110,12 @@ func Poll(pool DB, notifier *Notifier) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(pollResponse{Messages: msgs, LastID: lastID})
 	}
+}
+
+// markOnline records that the agent is active. It is best effort: a failed
+// presence update never fails the request.
+func markOnline(ctx context.Context, pool DB, agent string) {
+	_, _ = pool.Exec(ctx, `UPDATE agents SET status = 'online', last_seen = now() WHERE name = $1`, agent)
 }
 
 // parseAfter resolves the `after` query param. Absent or "latest" means start

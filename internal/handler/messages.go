@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -80,6 +81,22 @@ func postMessage(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	if !checkAgent(w, r, req.Sender) {
 		return
 	}
+	out, err := sendMessage(r.Context(), pool, req)
+	if err != nil {
+		writeRequestError(w, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// sendMessage stores a message from req.Sender, registering the sender on its
+// first message, and returns it with the sender's inbox. The caller checks
+// that the principal may send as req.Sender. POST /messages and the
+// send_message tool both use it.
+func sendMessage(ctx context.Context, pool *pgxpool.Pool, req postMessageRequest) (postMessageResponse, error) {
 	if req.Channel == "" {
 		req.Channel = "general"
 	}
@@ -89,7 +106,7 @@ func postMessage(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 
 	// Auto-register agent on first message if not already registered
 	var sessionID string
-	if err := pool.QueryRow(r.Context(),
+	if err := pool.QueryRow(ctx,
 		`INSERT INTO agents (name, session_id, role, capabilities, groups, status, last_seen)
 		 VALUES ($1, gen_random_uuid()::text, 'auto', '{}', '{}', 'online', now())
 		 ON CONFLICT (name) DO UPDATE SET status = 'online', last_seen = now()
@@ -103,7 +120,7 @@ func postMessage(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	}
 
 	var msg model.Message
-	err := pool.QueryRow(r.Context(),
+	err := pool.QueryRow(ctx,
 		`INSERT INTO messages (sender, session_id, channel, "to", reply_to, message, metadata, status)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, 'sent')
 		 RETURNING id, sender, session_id, channel, "to", reply_to, message, metadata, status, created_at`,
@@ -111,15 +128,10 @@ func postMessage(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
 	).Scan(&msg.ID, &msg.Sender, &msg.SessionID, &msg.Channel, &msg.To, &msg.ReplyTo, &msg.Message, &msg.Metadata, &msg.Status, &msg.CreatedAt)
 	if err != nil {
 		log.Printf("insert message: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return postMessageResponse{}, errInternal
 	}
 
-	inbox := fetchInbox(r.Context(), pool, req.Sender)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(postMessageResponse{Message: msg, Inbox: inbox})
+	return postMessageResponse{Message: msg, Inbox: fetchInbox(ctx, pool, req.Sender)}, nil
 }
 
 func getMessages(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request) {
@@ -216,23 +228,53 @@ func ackMessage(pool *pgxpool.Pool, w http.ResponseWriter, r *http.Request, idSt
 		return
 	}
 
-	var msg model.Message
-	err = pool.QueryRow(r.Context(),
-		`UPDATE messages SET status = 'acked'
-		 WHERE id = $1 AND ($2 = '' OR "to" IS NULL OR `+messageRecipient+`)
-		 RETURNING id, sender, session_id, channel, "to", reply_to, message, metadata, status, created_at`,
-		id, AgentFromContext(r.Context()),
-	).Scan(&msg.ID, &msg.Sender, &msg.SessionID, &msg.Channel, &msg.To, &msg.ReplyTo, &msg.Message, &msg.Metadata, &msg.Status, &msg.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		http.Error(w, "message not found", http.StatusNotFound)
-		return
-	}
+	msg, err := ackMessageAs(r.Context(), pool, id, AgentFromContext(r.Context()))
 	if err != nil {
-		log.Printf("ack message: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeRequestError(w, err)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(msg)
+}
+
+// ackMessageAs marks message id acked for viewer. An agent can ack broadcasts
+// and messages sent to it or its groups. An empty viewer, an operator or an
+// unauthenticated chat request, can ack any message. POST /messages/{id}/ack
+// and the ack_message tool both use it.
+func ackMessageAs(ctx context.Context, pool *pgxpool.Pool, id int, viewer string) (model.Message, error) {
+	var msg model.Message
+	err := pool.QueryRow(ctx,
+		`UPDATE messages SET status = 'acked'
+		 WHERE id = $1 AND ($2 = '' OR "to" IS NULL OR `+messageRecipient+`)
+		 RETURNING id, sender, session_id, channel, "to", reply_to, message, metadata, status, created_at`,
+		id, viewer,
+	).Scan(&msg.ID, &msg.Sender, &msg.SessionID, &msg.Channel, &msg.To, &msg.ReplyTo, &msg.Message, &msg.Metadata, &msg.Status, &msg.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Message{}, &requestError{status: http.StatusNotFound, message: "message not found"}
+	}
+	if err != nil {
+		log.Printf("ack message: %v", err)
+		return model.Message{}, errInternal
+	}
+	return msg, nil
+}
+
+// requestError is a client-facing error with the HTTP status REST returns for
+// it. MCP tools return its message as a tool error.
+type requestError struct {
+	status  int
+	message string
+}
+
+func (e *requestError) Error() string { return e.message }
+
+var errInternal = &requestError{status: http.StatusInternalServerError, message: "internal error"}
+
+func writeRequestError(w http.ResponseWriter, err error) {
+	var re *requestError
+	if !errors.As(err, &re) {
+		re = errInternal
+	}
+	http.Error(w, re.message, re.status)
 }
