@@ -84,6 +84,8 @@ Moat sandboxes don't get the machine credential, because Moat doesn't mount the 
 
 Device approval can be phished: someone could get a code approved for their own machine. The approval page therefore shows the requesting machine's description, source address and prefix. Codes expire after 10 minutes and are single-use.
 
+The operator session cookie reaches every port on the operator's host, so a local process can replay it. It is limited to device approval, lasts 30 minutes, and cannot approve on its own: approving needs the admin key typed in at the moment of approval. A replayed cookie can at most view pending requests, deny them, or sign the session out.
+
 ## Data model
 
 ```sql
@@ -140,8 +142,9 @@ The routes follow RFC 8628, with Murmur-specific bodies:
 - `POST /device/code` `{description, prefix}` returns `{device_code, user_code, verification_uri, expires_in: 600, interval: 5}`. It is unauthenticated and rate-limited per source address.
 - `POST /device/token` `{device_code}` returns `authorization_pending` until the request is approved, then `{machine_secret, prefix}` once.
 - `GET /approve` is the page where the operator enters or confirms the code. The operator must be signed in on it. The page shows the description, source address and prefix, and lets the operator change the prefix before approving.
+- `POST /device/approve` `{user_code, prefix, admin_key}` needs the session, its CSRF token and the admin key, which the operator types next to the Approve button. The admin key in `X-Murmur-Key` approves without a session. `POST /device/deny` `{user_code}` needs only the session and its CSRF token, or the admin key header.
 
-The approval page signs the operator in with the admin key once and sets an HttpOnly, SameSite=Strict session cookie that lasts 30 minutes. The admin key itself is never stored in the browser. Browsers do not separate cookies by port, so any other server the operator opens on the same host receives this cookie. The session is therefore scoped to device approval: it authenticates only `GET /approve`, `POST /device/approve`, `POST /device/deny` and `DELETE /operator/session`. Every other admin route takes only the admin key, and the dashboard keeps the admin key in page memory as before. There is no CSRF cookie: the CSRF token is derived per session, stored only as a hash, rendered into the signed-in approval page, and sent back in `X-Murmur-CSRF` on approve, deny and sign-out.
+The approval page signs the operator in with the admin key once and sets an HttpOnly, SameSite=Strict session cookie that lasts 30 minutes. The admin key itself is never stored in the browser. Browsers do not separate cookies by port, so any other server the operator opens on the same host receives this cookie. The session is therefore scoped to device approval: it authenticates only `GET /approve`, `POST /device/approve`, `POST /device/deny` and `DELETE /operator/session`. Every other admin route takes only the admin key, and the dashboard keeps the admin key in page memory as before. There is no CSRF cookie: the CSRF token is derived per session, stored only as a hash, rendered into the signed-in approval page, and sent back in `X-Murmur-CSRF` on approve, deny and sign-out. The token stops cross-site forgery but not a replayed cookie, which can load the page and read it. Approval therefore also requires the admin key in the request body, so a leaked cookie can view pending requests and deny them, but cannot approve its own request and mint a machine credential.
 
 When agents reach the bus at a different address than requests arrive on, the operator sets `MURMUR_PUBLIC_URL`. `verification_uri`, watch token `poll_url` and `GET /connect` then use it instead of the Host header. `X-Forwarded-*` headers are never trusted.
 

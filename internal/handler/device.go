@@ -298,9 +298,12 @@ var (
 	errDeviceRequestNotPending = errors.New("this device request was already approved, denied, or has expired")
 )
 
-// decideDevice approves or denies a pending request. It takes the admin key,
-// or an operator session with its CSRF token. AuthMiddleware passes these
-// routes through, so this checks the credential itself.
+// decideDevice approves or denies a pending request. It takes the admin key
+// in a key header, or an operator session with its CSRF token. Approving
+// with a session also needs the admin key in the admin_key body field: a
+// replayed session cookie can read the page's CSRF token, so the session
+// alone must not mint a machine credential. AuthMiddleware passes these
+// routes through, so this checks the credentials itself.
 func decideDevice(pool *pgxpool.Pool, adminKey string, approve bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -309,7 +312,8 @@ func decideDevice(pool *pgxpool.Pool, adminKey string, approve bool) http.Handle
 			return
 		}
 		key := requestKey(r)
-		if !matchesAdminKey(key, adminKey) && (key != "" || !operatorSignedIn(r.Context())) {
+		headerAdmin := matchesAdminKey(key, adminKey)
+		if !headerAdmin && (key != "" || !operatorSignedIn(r.Context())) {
 			if key == "" {
 				http.Error(w, "unauthorized: sign in as the operator", http.StatusUnauthorized)
 				return
@@ -320,11 +324,16 @@ func decideDevice(pool *pgxpool.Pool, adminKey string, approve bool) http.Handle
 		var req struct {
 			UserCode string `json:"user_code"`
 			Prefix   string `json:"prefix"`
+			AdminKey string `json:"admin_key"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
 			http.Error(w, "invalid device decision", http.StatusBadRequest)
+			return
+		}
+		if approve && !headerAdmin && !matchesAdminKey(req.AdminKey, adminKey) {
+			http.Error(w, "forbidden: approving a machine requires the admin key", http.StatusForbidden)
 			return
 		}
 		userCode, ok := normalizeUserCode(req.UserCode)

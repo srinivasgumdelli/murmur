@@ -459,7 +459,16 @@ func TestMachineCredentials(t *testing.T) {
 			required.ServeHTTP(rec, req)
 			done <- rec
 		}()
+		deadline := time.Now().Add(10 * time.Second)
 		for waiting := false; !waiting; {
+			if time.Now().After(deadline) {
+				t.Fatal("the revoke never waited for the name lock")
+			}
+			select {
+			case rec := <-done:
+				t.Fatalf("the revoke finished without waiting for the name lock: %d %s", rec.Code, rec.Body)
+			default:
+			}
 			if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
 				AND objid::text::bigint = (hashtext('murmur-agent:late-kept')::bigint & 4294967295))`).Scan(&waiting); err != nil {
 				t.Fatal(err)

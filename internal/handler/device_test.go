@@ -276,9 +276,11 @@ func TestDeviceApproval(root *testing.T) {
 		}
 		return s
 	}
+	// decide approves as the approval page does: session, CSRF token and the
+	// admin key in the body. Deny sends no admin key.
 	decide := func(handler http.Handler, s *session, action, userCode, prefix string, want int) *httptest.ResponseRecorder {
 		t.Helper()
-		body, _ := json.Marshal(map[string]string{"user_code": userCode, "prefix": prefix})
+		body, _ := json.Marshal(map[string]string{"user_code": userCode, "prefix": prefix, "admin_key": admin})
 		if action == "deny" {
 			body, _ = json.Marshal(map[string]string{"user_code": userCode})
 		}
@@ -378,6 +380,47 @@ func TestDeviceApproval(root *testing.T) {
 		enroll("sri-mac-reviewer", http.StatusForbidden)
 		enroll("sri-laptop-reviewer", http.StatusOK)
 		expect(h.required, call{method: http.MethodGet, path: "/identity", key: agentKey}, http.StatusOK)
+	})
+
+	run("approval with a session needs the admin key", func() {
+		code := requestCode("replayed cookie box", "replay-")
+		credentials := func() int {
+			t.Helper()
+			var n int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM machine_credentials WHERE prefix = 'replay-'`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		// A replayed cookie can read the CSRF token from the page, so the
+		// session and token alone do not approve.
+		for _, body := range []string{
+			fmt.Sprintf(`{"user_code":%q,"prefix":"replay-"}`, code.UserCode),
+			fmt.Sprintf(`{"user_code":%q,"prefix":"replay-","admin_key":""}`, code.UserCode),
+			fmt.Sprintf(`{"user_code":%q,"prefix":"replay-","admin_key":"wrong"}`, code.UserCode),
+			fmt.Sprintf(`{"user_code":%q,"prefix":"replay-","admin_key":%q}`, code.UserCode, admin+"x"),
+		} {
+			for _, handler := range []http.Handler{h.required, h.off} {
+				expect(handler, call{method: http.MethodPost, path: "/device/approve", body: body, session: operator, csrf: operator.csrf}, http.StatusForbidden)
+			}
+		}
+		if n := credentials(); n != 0 {
+			t.Fatalf("refused approvals minted %d credentials", n)
+		}
+		expectTokenError(code.DeviceCode, "authorization_pending")
+		// The admin key in the body, with the session, approves.
+		decide(h.required, operator, "approve", code.UserCode, "replay-", http.StatusOK)
+		if n := credentials(); n != 1 {
+			t.Fatalf("approval minted %d credentials", n)
+		}
+		// The admin key header still approves without a session, for scripts.
+		scripted := requestCode("scripted box", "script-")
+		expect(h.required, call{method: http.MethodPost, path: "/device/approve", key: admin,
+			body: fmt.Sprintf(`{"user_code":%q,"prefix":"script-"}`, scripted.UserCode)}, http.StatusOK)
+		// Deny needs only the session and its token.
+		denied := requestCode("denied box", "denied-")
+		decide(h.required, operator, "deny", denied.UserCode, "", http.StatusOK)
+		expectTokenError(denied.DeviceCode, "access_denied")
 	})
 
 	run("deny", func() {

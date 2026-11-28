@@ -134,7 +134,7 @@ func TestDeviceFlowAgainstRealBus(t *testing.T) {
 			approveErr = err
 			return nil
 		}
-		resp := post("/device/approve", fmt.Sprintf(`{"user_code":%q,"prefix":"e2e-box-"}`, userCode), csrf)
+		resp := post("/device/approve", fmt.Sprintf(`{"user_code":%q,"prefix":"e2e-box-","admin_key":%q}`, userCode, admin), csrf)
 		var buf bytes.Buffer
 		_, _ = buf.ReadFrom(resp.Body)
 		resp.Body.Close()

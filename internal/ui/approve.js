@@ -40,7 +40,13 @@ if (request) {
     error.hidden = true;
     for (const button of buttons) button.disabled = true;
     const body = { user_code: request.dataset.code };
-    if (action === "approve") body.prefix = document.getElementById("prefix").value.trim();
+    const adminKey = document.getElementById("approve-key");
+    if (action === "approve") {
+      body.prefix = document.getElementById("prefix").value.trim();
+      // The key goes only into this request and is cleared from the field.
+      body.admin_key = adminKey.value;
+    }
+    adminKey.value = "";
     try {
       const out = await send("POST", `/device/${action}`, body);
       form.hidden = true;

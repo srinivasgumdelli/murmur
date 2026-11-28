@@ -54,6 +54,11 @@
         <p class="hint">The machine may claim unused names that start with this prefix. Requested: <code>{{.Prefix}}</code></p>
         <div class="form-row">
           <input id="prefix" name="prefix" value="{{.Prefix}}" autocomplete="off" spellcheck="false" required>
+        </div>
+        <label for="approve-key">Admin key</label>
+        <p class="hint">Approving mints a credential, so it needs the admin key again. Denying does not.</p>
+        <div class="form-row">
+          <input id="approve-key" name="admin_key" type="password" autocomplete="off" spellcheck="false" required>
           <button class="button button-primary" type="submit" value="approve">Approve</button>
           <button id="deny" class="button" type="button">Deny</button>
         </div>
