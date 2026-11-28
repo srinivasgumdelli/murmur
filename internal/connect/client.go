@@ -59,7 +59,11 @@ func (c *client) request(ctx context.Context, method, path, key string, body, ou
 		}
 		input = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, input)
+	target := c.base + path
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		target = path // an absolute poll_url from a watch token
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, input)
 	if err != nil {
 		return err
 	}

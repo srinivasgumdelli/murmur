@@ -54,6 +54,10 @@ func main() {
 		if child, ok := err.(*exec.ExitError); ok && child.ExitCode() > 0 {
 			os.Exit(child.ExitCode())
 		}
+		var exit *connect.ExitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.Code)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
