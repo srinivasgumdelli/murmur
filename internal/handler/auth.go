@@ -137,7 +137,9 @@ func issueKey(ctx context.Context, pool *pgxpool.Pool, req createKeyRequest, key
 			if _, err := tx.Exec(ctx, `DELETE FROM api_keys WHERE agent = $1`, req.Agent); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE agents SET self_enrolled = false, role = 'coding-agent', description = NULL,
+			// The name now belongs to the operator, so revoking the machine
+			// that claimed it must no longer revoke it.
+			if _, err := tx.Exec(ctx, `UPDATE agents SET self_enrolled = false, enrolled_by = NULL, role = 'coding-agent', description = NULL,
 				capabilities = '{}', groups = '{}', memory_lead = false WHERE name = $1`, req.Agent); err != nil {
 				return err
 			}
@@ -224,13 +226,33 @@ type keyLookup interface {
 
 func AuthMiddleware(pool keyLookup, authMode string, adminKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := requestKey(r)
+		// The machine claim route checks its own credential.
+		if r.Method == http.MethodPost && r.URL.Path == "/enroll" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// A machine secret only claims names. Refuse it everywhere else, even
+		// where a request without a key would be allowed.
+		if strings.HasPrefix(key, machineSecretPrefix) && pool != nil {
+			machine, err := isMachineSecret(r.Context(), pool, key)
+			if err != nil {
+				log.Printf("auth: look up machine credential: %v", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if machine {
+				http.Error(w, "unauthorized: a machine credential only enrolls agents with POST /enroll", http.StatusUnauthorized)
+				return
+			}
+		}
+
 		switch r.URL.Path {
 		case "/health", "/", "/connect", "/dashboard.css", "/dashboard.js":
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		key := requestKey(r)
 		identityRoute := r.URL.Path == "/identity"
 		if !identityRoute && (authMode == "" || authMode == "off") {
 			// Chat remains open. The configured admin key can still manage

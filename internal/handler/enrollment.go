@@ -83,25 +83,8 @@ func privateEnrollment(pool *pgxpool.Pool, limiter *claimLimiter) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /enroll", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-
-		var req struct {
-			Agent   string `json:"agent"`
-			KeyHash string `json:"key_hash"`
-		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF || !model.ValidAgentName(req.Agent) || strings.EqualFold(req.Agent, "system") {
-			http.Error(w, "invalid enrollment request", http.StatusBadRequest)
-			return
-		}
-		hash, err := hex.DecodeString(req.KeyHash)
-		if err != nil || len(hash) != 32 || hex.EncodeToString(hash) != req.KeyHash {
-			http.Error(w, "key_hash must be a lowercase SHA-256 digest", http.StatusBadRequest)
+		req, ok := decodeEnrollRequest(w, r)
+		if !ok {
 			return
 		}
 
@@ -114,7 +97,7 @@ func privateEnrollment(pool *pgxpool.Pool, limiter *claimLimiter) http.Handler {
 			return
 		}
 
-		switch err := claimAgent(r.Context(), pool, req.Agent, req.KeyHash); {
+		switch err := claimAgent(r.Context(), pool, req.Agent, req.KeyHash, nil); {
 		case errors.Is(err, errEnrollmentConflict):
 			http.Error(w, errEnrollmentConflict.Error(), http.StatusConflict)
 		case err != nil:
@@ -128,6 +111,34 @@ func privateEnrollment(pool *pgxpool.Pool, limiter *claimLimiter) http.Handler {
 		}
 	})
 	return mux
+}
+
+type enrollRequest struct {
+	Agent   string `json:"agent"`
+	KeyHash string `json:"key_hash"`
+}
+
+// decodeEnrollRequest reads a strict {agent, key_hash} body. It writes the
+// error response and returns false when the request is invalid.
+func decodeEnrollRequest(w http.ResponseWriter, r *http.Request) (enrollRequest, bool) {
+	var req enrollRequest
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+		return req, false
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF || !model.ValidAgentName(req.Agent) || strings.EqualFold(req.Agent, "system") {
+		http.Error(w, "invalid enrollment request", http.StatusBadRequest)
+		return req, false
+	}
+	hash, err := hex.DecodeString(req.KeyHash)
+	if err != nil || len(hash) != 32 || hex.EncodeToString(hash) != req.KeyHash {
+		http.Error(w, "key_hash must be a lowercase SHA-256 digest", http.StatusBadRequest)
+		return req, false
+	}
+	return req, true
 }
 
 // lockAgentName serializes claims and admin key issuance for one name,
@@ -154,14 +165,32 @@ func checkSelfEnrolledVariant(ctx context.Context, tx pgx.Tx, agent string) erro
 	return nil
 }
 
-func claimAgent(ctx context.Context, pool *pgxpool.Pool, agent, keyHash string) error {
+var errCredentialRevoked = errors.New("machine credential was revoked")
+
+// claimAgent claims an unused name for the holder of keyHash. enrolledBy is
+// the machine credential making the claim, or nil for the private listener.
+func claimAgent(ctx context.Context, pool *pgxpool.Pool, agent, keyHash string, enrolledBy *int64) error {
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if enrolledBy != nil {
+			// Hold the credential row before the name lock. Revocation updates
+			// this row first, so it waits for this claim to commit and then
+			// sees the new agent, and a later claim sees the revocation.
+			var live bool
+			err := tx.QueryRow(ctx, `SELECT true FROM machine_credentials
+				WHERE id = $1 AND revoked_at IS NULL FOR SHARE`, *enrolledBy).Scan(&live)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errCredentialRevoked
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if err := lockAgentName(ctx, tx, agent); err != nil {
 			return err
 		}
-		inserted, err := tx.Exec(ctx, `INSERT INTO agents (name, session_id, role, status, self_enrolled)
-			VALUES ($1, gen_random_uuid()::text, 'coding-agent', 'offline', true)
-			ON CONFLICT (name) DO NOTHING`, agent)
+		inserted, err := tx.Exec(ctx, `INSERT INTO agents (name, session_id, role, status, self_enrolled, enrolled_by)
+			VALUES ($1, gen_random_uuid()::text, 'coding-agent', 'offline', true, $2)
+			ON CONFLICT (name) DO NOTHING`, agent, enrolledBy)
 		if err != nil {
 			return err
 		}
