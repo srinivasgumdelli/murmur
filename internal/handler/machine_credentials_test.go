@@ -436,6 +436,59 @@ func TestMachineCredentials(t *testing.T) {
 		claim(required, otherSecret, "sri-mac-still-works", "still-works-key-2", http.StatusConflict)
 	})
 
+	t.Run("revoking agents spares a name reclaimed while it waits", func(t *testing.T) {
+		raceID, raceSecret := create(required, "late-")
+		claim(required, raceSecret, "late-taken", "late-taken-key", http.StatusOK)
+		claim(required, raceSecret, "late-kept", "late-kept-key", http.StatusOK)
+
+		// Hold the name lock that a reclaim takes, so the revoke selects the
+		// name and then waits for it.
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if err := lockAgentName(ctx, tx, "late-kept"); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/machine-credentials/%d?agents=true", raceID), nil).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+admin)
+			rec := httptest.NewRecorder()
+			required.ServeHTTP(rec, req)
+			done <- rec
+		}()
+		for waiting := false; !waiting; {
+			if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+				AND objid::text::bigint = (hashtext('murmur-agent:late-kept')::bigint & 4294967295))`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if !waiting {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		// Reclaim the name as issueKey does, then release the lock.
+		for _, stmt := range []string{
+			`DELETE FROM api_keys WHERE agent = 'late-kept'`,
+			`UPDATE agents SET self_enrolled = false, enrolled_by = NULL WHERE name = 'late-kept'`,
+			fmt.Sprintf(`INSERT INTO api_keys (key_hash, agent) VALUES ('%s', 'late-kept')`, hashKey("late-operator-key")),
+		} {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rec := <-done
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"revoked_agents":["late-taken"]`) {
+			t.Fatalf("revoke returned %d %s", rec.Code, rec.Body)
+		}
+		do(required, http.MethodGet, "/identity", "late-taken-key", "", http.StatusUnauthorized)
+		do(required, http.MethodGet, "/identity", "late-operator-key", "", http.StatusOK)
+	})
+
 	t.Run("revoking agents spares reclaimed names", func(t *testing.T) {
 		do(required, http.MethodDelete, fmt.Sprintf("/machine-credentials/%d?agents=true", otherID), admin, "", http.StatusOK)
 		do(required, http.MethodGet, "/identity", "limit-4-key", "", http.StatusUnauthorized)

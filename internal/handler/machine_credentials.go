@@ -252,11 +252,21 @@ func revokeMachineCredential(pool *pgxpool.Pool, w http.ResponseWriter, r *http.
 			if err := lockAgentName(r.Context(), tx, name); err != nil {
 				return err
 			}
+			// An admin reclaim may have taken the name between the query
+			// above and the lock. It then belongs to the operator, so skip it.
+			var stillEnrolled bool
+			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM agents WHERE name = $1 AND enrolled_by = $2)`,
+				name, id).Scan(&stillEnrolled); err != nil {
+				return err
+			}
+			if !stillEnrolled {
+				continue
+			}
 			if err := revokeAgent(r.Context(), tx, name); err != nil {
 				return err
 			}
+			out.RevokedAgents = append(out.RevokedAgents, name)
 		}
-		out.RevokedAgents = append(out.RevokedAgents, names...)
 		return nil
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
