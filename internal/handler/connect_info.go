@@ -100,7 +100,7 @@ func connectInstructions(base, authMode string, enrollmentPort int, oauth bool) 
 	if authMode == "required" {
 		if oauth {
 			fmt.Fprintf(&b, "\n## 1. Add the MCP server by URL and log in (host clients)\n\n")
-			fmt.Fprintf(&b, "This bus is on a loopback or HTTPS address, so Claude Code and Codex can log in with OAuth. No key, launcher or CLI is involved. Add the server, then log in once in the browser, where the operator approves the login with the admin key and picks the agent name.\n\n")
+			fmt.Fprintf(&b, "This bus is on a loopback or HTTPS address, so Claude Code and Codex can log in with OAuth. No key, launcher or CLI is involved. Add the server, then log in once in the browser, where the operator approves the login with the admin key and picks a name prefix. Each session then acts as its own agent once it calls `register`: without `name`, the prefix plus the name of your workspace folder. Add `name` only if another session already holds that default, and call `register` again whenever a tool asks you to.\n\n")
 			fmt.Fprintf(&b, "```bash\n# Claude Code: add the server, then run /mcp and choose Authenticate\nclaude mcp add --transport http --scope user murmur %s/mcp\n\n# Codex: add the server, then log in (leave bearer_token_env_var unset)\ncodex mcp add murmur --url %s/mcp\ncodex mcp login murmur\n```\n\n", base, base)
 			fmt.Fprintf(&b, "Containers and clients that cannot open a browser use the launcher below instead.\n")
 			fmt.Fprintf(&b, "\n### Alternative: connect with the launcher\n\n")

@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -283,10 +285,10 @@ func (b *oauthLoginBus) decide(action string, body map[string]any, want int) (co
 	return d, out
 }
 
-// approve approves request as agent and returns the code.
-func (b *oauthLoginBus) approve(request, agent string, bind bool) string {
+// approve approves request with a name prefix and returns the code.
+func (b *oauthLoginBus) approve(request, prefix string) string {
 	b.t.Helper()
-	d, _ := b.decide("approve", map[string]any{"request": request, "agent": agent, "bind_existing": bind}, http.StatusOK)
+	d, _ := b.decide("approve", map[string]any{"request": request, "prefix": prefix}, http.StatusOK)
 	u, err := url.Parse(d.RedirectTo)
 	if err != nil || u.Query().Get("state") != "state-123" || u.Query().Get("code") == "" {
 		b.t.Fatalf("approve redirect_to %q", d.RedirectTo)
@@ -339,10 +341,10 @@ func (b *oauthLoginBus) expectTokens(form url.Values) tokenPair {
 	return tokenPair{access, refresh}
 }
 
-// login runs a whole login for agent and returns the tokens.
-func (b *oauthLoginBus) login(clientID, redirect, agent string, bind bool) tokenPair {
+// login runs a whole login with a name prefix and returns the tokens.
+func (b *oauthLoginBus) login(clientID, redirect, prefix string) tokenPair {
 	b.t.Helper()
-	code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent, bind)
+	code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), prefix)
 	return b.expectTokens(b.codeForm(clientID, redirect, code))
 }
 
@@ -367,11 +369,11 @@ func (b *oauthLoginBus) exec(sql string, args ...any) {
 	}
 }
 
-// grantRevoked reports whether agent's grant is revoked.
-func (b *oauthLoginBus) grantRevoked(agent string) bool {
+// grantRevoked reports whether the grant with prefix is revoked.
+func (b *oauthLoginBus) grantRevoked(prefix string) bool {
 	b.t.Helper()
 	var revoked bool
-	if err := b.pool.QueryRow(b.ctx, `SELECT revoked_at IS NOT NULL FROM oauth_grants WHERE agent = $1`, agent).Scan(&revoked); err != nil {
+	if err := b.pool.QueryRow(b.ctx, `SELECT revoked_at IS NOT NULL FROM oauth_grants WHERE prefix = $1`, prefix).Scan(&revoked); err != nil {
 		b.t.Fatal(err)
 	}
 	return revoked
@@ -431,7 +433,7 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 		_, page := b.expect(oauthCall{method: http.MethodGet, path: consent, cookie: cookie}, http.StatusOK)
 		consentSeen = page
 		request, _ := url.Parse(consent)
-		body2, _ := json.Marshal(map[string]any{"request": request.Query().Get("request"), "agent": "go-sdk-test", "admin_key": oauthLoginTestAdmin})
+		body2, _ := json.Marshal(map[string]any{"request": request.Query().Get("request"), "prefix": "go-sdk-test-", "admin_key": oauthLoginTestAdmin})
 		_, decided := b.expect(oauthCall{method: http.MethodPost, path: "/oauth/consent/approve", body: string(body2), cookie: cookie, csrf: csrf}, http.StatusOK)
 		var d consentDecision
 		if err := json.Unmarshal([]byte(decided), &d); err != nil {
@@ -455,6 +457,7 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "oauth-test", Version: "1"}, nil)
+	client.AddRoots(&mcp.Root{URI: "file:///Users/sri/Repos/nimbus"})
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: b.server.URL + "/mcp", OAuthHandler: handler}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -473,24 +476,8 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 	if len(tools.Tools) == 0 {
 		t.Fatal("tools/list returned no tools")
 	}
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_watch_token"})
-	if err != nil || result.IsError {
-		t.Fatalf("get_watch_token = %+v, %v", result, err)
-	}
-	watch, _ := json.Marshal(result.StructuredContent)
-	var w watchTokenOutput
-	if err := json.Unmarshal(watch, &w); err != nil || w.Agent != "go-sdk-test" || !strings.HasPrefix(w.Token, watchTokenPrefix) {
-		t.Fatalf("watch token %s", watch)
-	}
-	// The watch token works as it does for an agent key.
-	b.expect(oauthCall{method: http.MethodGet, path: "/messages/poll?agent=go-sdk-test&timeout=1", key: w.Token}, http.StatusOK)
-
-	var self bool
-	if err := b.pool.QueryRow(ctx, `SELECT self_enrolled FROM agents WHERE name = 'go-sdk-test'`).Scan(&self); err != nil || self {
-		t.Fatalf("agent self_enrolled = %v, %v; want an operator-made agent", self, err)
-	}
-
-	// Refresh with the token the SDK holds, as a client does on expiry.
+	// A second session on the same OAuth token, in another checkout. Both
+	// resolve their agents at once, from their own roots.
 	ts, err := handler.TokenSource(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -499,6 +486,46 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	atlas := b.mcpSession(tok.AccessToken, "file:///Users/sri/Repos/atlas")
+	results := make([]*mcp.CallToolResult, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i, s := range []*mcp.ClientSession{session, atlas} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Identity comes from register; then the watch token.
+			if results[i], errs[i] = s.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent"}}); errs[i] != nil || results[i].IsError {
+				return
+			}
+			results[i], errs[i] = s.CallTool(ctx, &mcp.CallToolParams{Name: "get_watch_token"})
+		}()
+	}
+	wg.Wait()
+	for i := range results {
+		if errs[i] != nil || results[i].IsError {
+			t.Fatalf("get_watch_token %d = %+v, %v", i, results[i], errs[i])
+		}
+	}
+	watch, _ := json.Marshal(results[0].StructuredContent)
+	var w watchTokenOutput
+	// The session acts as the login's prefix plus its root's basename.
+	if err := json.Unmarshal(watch, &w); err != nil || w.Agent != "go-sdk-test-nimbus" || !strings.HasPrefix(w.Token, watchTokenPrefix) {
+		t.Fatalf("watch token %s", watch)
+	}
+	second, _ := json.Marshal(results[1].StructuredContent)
+	if !strings.Contains(string(second), `"agent":"go-sdk-test-atlas"`) {
+		t.Fatalf("second session's watch token %s", second)
+	}
+	// The watch token works as it does for an agent key.
+	b.expect(oauthCall{method: http.MethodGet, path: "/messages/poll?agent=go-sdk-test-nimbus&timeout=1", key: w.Token}, http.StatusOK)
+
+	var self bool
+	if err := b.pool.QueryRow(ctx, `SELECT self_enrolled FROM agents WHERE name = 'go-sdk-test-nimbus'`).Scan(&self); err != nil || self {
+		t.Fatalf("agent self_enrolled = %v, %v; want an operator-made agent", self, err)
+	}
+
+	// Refresh with the token the SDK holds, as a client does on expiry.
 	var clientID string
 	if err := b.pool.QueryRow(ctx, `SELECT client_id FROM oauth_clients WHERE client_name = 'Go SDK Test'`).Scan(&clientID); err != nil {
 		t.Fatal(err)
@@ -512,7 +539,7 @@ func TestOAuthLoginEndToEnd(t *testing.T) {
 	b.expectMCP(tok.AccessToken, http.StatusOK)
 
 	var lastUsed *time.Time
-	if err := b.pool.QueryRow(ctx, `SELECT last_used_at FROM oauth_grants WHERE agent = 'go-sdk-test'`).Scan(&lastUsed); err != nil || lastUsed == nil {
+	if err := b.pool.QueryRow(ctx, `SELECT last_used_at FROM oauth_grants WHERE prefix = 'go-sdk-test-'`).Scan(&lastUsed); err != nil || lastUsed == nil {
 		t.Fatalf("grant last_used_at = %v, %v", lastUsed, err)
 	}
 }
@@ -704,7 +731,7 @@ func TestOAuthConsent(t *testing.T) {
 		cookie, _ := b.signIn()
 		resp, page = b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + id, cookie: cookie}, http.StatusOK)
 		for _, want := range []string{"Claude &lt;b&gt;Code&lt;/b&gt;", redirect, clientID, "127.0.0.1", "Approve only a login you just started",
-			`value="claude-b-code-b"`, "New agent", `id="approve-key" type="password"`} {
+			`value="claude-b-code-b-"`, "Sessions will act as agents named", `id="approve-key" type="password"`} {
 			if !strings.Contains(page, want) {
 				t.Errorf("consent page lacks %q", want)
 			}
@@ -715,16 +742,14 @@ func TestOAuthConsent(t *testing.T) {
 		if resp.Header.Get("Content-Security-Policy") == "" || resp.Header.Get("Cache-Control") != "no-store" {
 			t.Fatal("consent page headers")
 		}
-		// A taken name suggests the next one, and an existing one asks for
-		// a second confirmation.
-		b.expect(oauthCall{method: http.MethodPost, path: "/keys", key: oauthLoginTestAdmin, body: `{"agent":"claude-b-code-b","enroll":true}`}, http.StatusCreated)
-		_, page = b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + id, cookie: cookie}, http.StatusOK)
-		if !strings.Contains(page, `value="claude-b-code-b-2"`) {
-			t.Fatal("taken name not suffixed")
+		// A checked prefix is shown, and an invalid one explains the rules.
+		_, page = b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + id + "&prefix=sri-claude-", cookie: cookie}, http.StatusOK)
+		if !strings.Contains(page, `value="sri-claude-"`) || !strings.Contains(page, "<code>sri-claude-nimbus</code>") {
+			t.Fatal("checked prefix not shown")
 		}
-		_, page = b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + id + "&name=claude-b-code-b", cookie: cookie}, http.StatusOK)
-		if !strings.Contains(page, `id="bind-existing"`) || !strings.Contains(page, "act as the existing agent claude-b-code-b") {
-			t.Fatal("existing name lacks the confirmation")
+		_, page = b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + id + "&prefix=no-dash", cookie: cookie}, http.StatusOK)
+		if !strings.Contains(page, `id="prefix-status" class="error"`) || !strings.Contains(page, "ends in") {
+			t.Fatal("invalid prefix lacks the notice")
 		}
 		// Unknown request, and the cookie on the page only.
 		_, page = b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + strings.Repeat("0", 64), cookie: cookie}, http.StatusOK)
@@ -739,9 +764,9 @@ func TestOAuthConsent(t *testing.T) {
 		id := b.startLogin(b.authorizeParams(clientID, redirect))
 		cookie, csrf := b.signIn()
 		for _, body := range []string{
-			`{"request":"` + id + `","agent":"sneaky"}`,
-			`{"request":"` + id + `","agent":"sneaky","admin_key":"wrong"}`,
-			`{"request":"` + id + `","agent":"sneaky","admin_key":""}`,
+			`{"request":"` + id + `","prefix":"sneaky-"}`,
+			`{"request":"` + id + `","prefix":"sneaky-","admin_key":"wrong"}`,
+			`{"request":"` + id + `","prefix":"sneaky-","admin_key":""}`,
 		} {
 			b.expect(oauthCall{method: http.MethodPost, path: "/oauth/consent/approve", body: body, cookie: cookie, csrf: csrf}, http.StatusForbidden)
 		}
@@ -756,7 +781,7 @@ func TestOAuthConsent(t *testing.T) {
 			t.Fatalf("a refused approval created state: %v %v", exists, err)
 		}
 		// With the key in the body, the same session approves.
-		body, _ := json.Marshal(map[string]any{"request": id, "agent": "session-approved", "admin_key": oauthLoginTestAdmin})
+		body, _ := json.Marshal(map[string]any{"request": id, "prefix": "session-approved-", "admin_key": oauthLoginTestAdmin})
 		_, out := b.expect(oauthCall{method: http.MethodPost, path: "/oauth/consent/approve", body: string(body), cookie: cookie, csrf: csrf}, http.StatusOK)
 		if !strings.Contains(out, "code=") {
 			t.Fatalf("approve %s", out)
@@ -775,45 +800,74 @@ func TestOAuthConsent(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &d); err != nil || !d.Denied || d.RedirectTo != redirect+"?error=access_denied&state=state-123" {
 			t.Fatalf("deny = %s", out)
 		}
-		b.decide("approve", map[string]any{"request": id, "agent": "late"}, http.StatusConflict)
+		b.decide("approve", map[string]any{"request": id, "prefix": "late-"}, http.StatusConflict)
 		b.decide("deny", map[string]any{"request": id}, http.StatusConflict)
 		b.decide("deny", map[string]any{"request": strings.Repeat("1", 64)}, http.StatusNotFound)
 		b.decide("deny", map[string]any{"request": "bad"}, http.StatusBadRequest)
 	})
 
-	t.Run("existing names", func(t *testing.T) {
+	t.Run("prefixes", func(t *testing.T) {
 		b := b.with(t)
 		b.expect(oauthCall{method: http.MethodPost, path: "/keys", key: oauthLoginTestAdmin, body: `{"agent":"alice","enroll":true}`}, http.StatusCreated)
 		id := b.startLogin(b.authorizeParams(clientID, redirect))
-		_, out := b.decide("approve", map[string]any{"request": id, "agent": "alice"}, http.StatusConflict)
-		if !strings.Contains(out, "already exists") {
-			t.Fatalf("unconfirmed bind: %s", out)
+		// Prefixes follow the machine-credential rules.
+		for _, prefix := range []string{"no-dash", "-bad-", "system-", "System-", "", "-", strings.Repeat("a", 64) + "-", "sp ace-"} {
+			b.decide("approve", map[string]any{"request": id, "prefix": prefix}, http.StatusBadRequest)
 		}
-		// Self-enrolled, reserved-only, look-alike and invalid names are
-		// refused even with the confirmation.
-		if err := claimAgent(ctx, b.pool, "claimed", hashKey("claimed-key"), nil); err != nil {
-			t.Fatal(err)
-		}
-		b.exec(`INSERT INTO reserved_agent_names (name) VALUES ('old-sender')`)
-		for _, name := range []string{"claimed", "Claimed", "old-sender", "OLD-SENDER", "Alice", "system", "-bad", ""} {
-			b.decide("approve", map[string]any{"request": id, "agent": name, "bind_existing": true}, http.StatusConflict)
-		}
+		// The agent-name fields are gone.
+		b.decide("approve", map[string]any{"request": id, "agent": "alice", "bind_existing": true}, http.StatusBadRequest)
 		var grants int
-		if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM oauth_grants WHERE agent IN ('alice', 'claimed', 'old-sender')`).Scan(&grants); err != nil || grants != 0 {
-			t.Fatalf("refused binds made %d grants, %v", grants, err)
+		if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM oauth_grants`).Scan(&grants); err != nil || grants != 1 {
+			// The "cookie and CSRF" subtest made the one grant.
+			t.Fatalf("refused prefixes made grants: %d %v", grants, err)
 		}
-		// The request is still pending, and the confirmed bind works.
-		code := b.approve(id, "alice", true)
-		tokens := b.expectTokens(b.codeForm(clientID, redirect, code))
-		_, body := b.expect(oauthCall{method: http.MethodPost, path: "/mcp", key: tokens.access,
-			body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_watch_token","arguments":{}}}`}, http.StatusOK)
-		if !strings.Contains(body, `\"agent\":\"alice\"`) && !strings.Contains(body, `"agent":"alice"`) {
-			t.Fatalf("bound token acts as someone else: %s", body)
+		// The request is still pending. Approving stores the prefix and
+		// creates no agent.
+		d, _ := b.decide("approve", map[string]any{"request": id, "prefix": "alice-"}, http.StatusOK)
+		u, _ := url.Parse(d.RedirectTo)
+		var agent *string
+		var prefix string
+		if err := b.pool.QueryRow(ctx, `SELECT agent, prefix FROM oauth_grants WHERE prefix = 'alice-'`).Scan(&agent, &prefix); err != nil || agent != nil {
+			t.Fatalf("grant agent %v, %v", agent, err)
 		}
-		// Binding kept alice's key and her operator-made status.
+		tokens := b.expectTokens(b.codeForm(clientID, redirect, u.Query().Get("code")))
+		// A session acts under the prefix; alice herself is out of reach.
+		session := b.mcpSession(tokens.access, "file:///work/nimbus")
+		if got := b.toolAgent(session); got != "alice-nimbus" {
+			t.Fatalf("session acts as %s", got)
+		}
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent", "name": ""}})
+		if err != nil || !result.IsError {
+			t.Fatalf("legacy name on a prefix grant: %+v %v", result, err)
+		}
 		var keys int
 		if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM api_keys WHERE agent = 'alice'`).Scan(&keys); err != nil || keys != 1 {
 			t.Fatalf("alice has %d keys", keys)
+		}
+
+		// One live grant per prefix: no equal, containing or contained one.
+		next := b.startLogin(b.authorizeParams(clientID, redirect))
+		cookie, _ := b.signIn()
+		_, page := b.expect(oauthCall{method: http.MethodGet, path: "/oauth/consent?request=" + next + "&prefix=alice-", cookie: cookie}, http.StatusOK)
+		if !strings.Contains(page, "Another live login uses the prefix alice-") {
+			t.Fatal("consent page does not flag a taken prefix")
+		}
+		for _, prefix := range []string{"alice-", "ALICE-", "alice-x-", "Alice-Team-"} {
+			if _, out := b.decide("approve", map[string]any{"request": next, "prefix": prefix}, http.StatusConflict); !strings.Contains(out, "overlaps") {
+				t.Fatalf("prefix %s: %s", prefix, out)
+			}
+		}
+		// Revoking the grant frees its prefix.
+		b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE prefix = 'alice-'`)
+		b.approve(next, "alice-")
+		// Only prefixes that start one another overlap: claude- and
+		// sri-claude- coexist, and so do names under them.
+		b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), "sri-claude-")
+		b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), "claude-")
+		b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), "lice-")
+		sri := b.startLogin(b.authorizeParams(clientID, redirect))
+		if _, out := b.decide("approve", map[string]any{"request": sri, "prefix": "sri-"}, http.StatusConflict); !strings.Contains(out, "sri-claude-") {
+			t.Fatalf("sri- next to sri-claude-: %s", out)
 		}
 	})
 
@@ -821,9 +875,45 @@ func TestOAuthConsent(t *testing.T) {
 		b := b.with(t)
 		id := b.startLogin(b.authorizeParams(clientID, redirect))
 		b.exec(`UPDATE oauth_requests SET expires_at = now() - interval '1 second' WHERE request_id = $1`, id)
-		b.decide("approve", map[string]any{"request": id, "agent": "too-late"}, http.StatusConflict)
+		b.decide("approve", map[string]any{"request": id, "prefix": "too-late-"}, http.StatusConflict)
 		b.decide("deny", map[string]any{"request": id}, http.StatusConflict)
 	})
+}
+
+// mcpSession connects with token, advertising roots.
+func (b *oauthLoginBus) mcpSession(token string, roots ...string) *mcp.ClientSession {
+	b.t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "oauth-session", Version: "1"}, nil)
+	for _, root := range roots {
+		client.AddRoots(&mcp.Root{URI: root})
+	}
+	session, err := client.Connect(b.ctx, &mcp.StreamableClientTransport{
+		Endpoint: b.server.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{key: token}},
+	}, nil)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+// toolAgent registers session with its default name and returns the agent
+// it then acts as, from get_watch_token.
+func (b *oauthLoginBus) toolAgent(session *mcp.ClientSession) string {
+	b.t.Helper()
+	if result, err := session.CallTool(b.ctx, &mcp.CallToolParams{Name: "register", Arguments: map[string]any{"role": "coding-agent"}}); err != nil || result.IsError {
+		b.t.Fatalf("register: %+v %v", result, err)
+	}
+	result, err := session.CallTool(b.ctx, &mcp.CallToolParams{Name: "get_watch_token"})
+	if err != nil || result.IsError {
+		b.t.Fatalf("get_watch_token: %+v %v", result, err)
+	}
+	out, _ := json.Marshal(result.StructuredContent)
+	var w watchTokenOutput
+	if err := json.Unmarshal(out, &w); err != nil {
+		b.t.Fatal(err)
+	}
+	return w.Agent
 }
 
 func (b *oauthLoginBus) enrollKey(agent string) string {
@@ -844,11 +934,11 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 	clientID := b.register("Token Client", redirect)
 	otherClient := b.register("Other Client", redirect)
 	n := 0
-	agent := func() string { n++; return "token-agent-" + string(rune('a'+n)) }
+	agent := func() string { n++; return "token-agent-" + string(rune('a'+n)) + "-" }
 
 	t.Run("request errors", func(t *testing.T) {
 		b := b.with(t)
-		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 		form := b.codeForm(clientID, redirect, code)
 		b.expectTokenError(url.Values{"code": {code}, "client_id": {clientID}}, "invalid_request")
 		f := url.Values{}
@@ -881,7 +971,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 			func(f url.Values) { f.Set("client_id", otherClient) },
 			func(f url.Values) { f.Set("redirect_uri", "http://localhost:9/callback") },
 		} {
-			code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+			code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 			form := b.codeForm(clientID, redirect, code)
 			bad := url.Values{}
 			for k, v := range form {
@@ -891,7 +981,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 			b.expectTokenError(bad, "invalid_grant")
 			b.expectTokenError(form, "invalid_grant")
 		}
-		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 		form := b.codeForm(clientID, redirect, code)
 		form.Del("code_verifier")
 		b.expectTokenError(form, "invalid_request")
@@ -913,15 +1003,15 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 	t.Run("the redirect must match the request, not just the client", func(t *testing.T) {
 		b := b.with(t)
 		other := "http://localhost:4000/callback"
-		code := b.approve(b.startLogin(b.authorizeParams(clientID, other)), agent(), false)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, other)), agent())
 		b.expectTokenError(b.codeForm(clientID, redirect, code), "invalid_grant")
-		code = b.approve(b.startLogin(b.authorizeParams(clientID, other)), agent(), false)
+		code = b.approve(b.startLogin(b.authorizeParams(clientID, other)), agent())
 		b.expectTokens(b.codeForm(clientID, other, code))
 	})
 
 	t.Run("code reuse revokes the grant", func(t *testing.T) {
 		b := b.with(t)
-		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 		form := b.codeForm(clientID, redirect, code)
 		tokens := b.expectTokens(form)
 		b.expectMCP(tokens.access, http.StatusOK)
@@ -937,7 +1027,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 
 	t.Run("expired code", func(t *testing.T) {
 		b := b.with(t)
-		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 		b.exec(`UPDATE oauth_requests SET code_expires_at = now() - interval '1 second' WHERE code_hash = $1`, hashKey(code))
 		b.expectTokenError(b.codeForm(clientID, redirect, code), "invalid_grant")
 		b.expectTokenError(b.codeForm(clientID, redirect, "not-a-code"), "invalid_grant")
@@ -945,7 +1035,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 
 	t.Run("refresh rotation and reuse", func(t *testing.T) {
 		b := b.with(t)
-		first := b.login(clientID, redirect, agent(), false)
+		first := b.login(clientID, redirect, agent())
 		refreshForm := func(token, client string) url.Values {
 			return url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {client}}
 		}
@@ -982,24 +1072,24 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 			ClientID string `json:"client_id"`
 		}
 		_ = json.Unmarshal([]byte(out), &reg)
-		tokens := b.login(reg.ClientID, redirect, agent(), false)
+		tokens := b.login(reg.ClientID, redirect, agent())
 		b.expectTokens(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {reg.ClientID}})
 	})
 
 	t.Run("expired refresh token", func(t *testing.T) {
 		b := b.with(t)
-		tokens := b.login(clientID, redirect, agent(), false)
+		tokens := b.login(clientID, redirect, agent())
 		b.exec(`UPDATE oauth_tokens SET expires_at = now() - interval '1 second' WHERE token_hash = $1`, hashKey(tokens.refresh))
 		b.expectTokenError(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}, "invalid_grant")
 	})
 
 	t.Run("resource is bound to the authorization request", func(t *testing.T) {
 		b := b.with(t)
-		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		code := b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 		b.exec(`UPDATE oauth_requests SET resource = 'https://other.example/mcp' WHERE code_hash = $1`, hashKey(code))
 		b.expectTokenError(b.codeForm(clientID, redirect, code), "invalid_target")
 		// Left out, the stored binding stands.
-		code = b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent(), false)
+		code = b.approve(b.startLogin(b.authorizeParams(clientID, redirect)), agent())
 		form := b.codeForm(clientID, redirect, code)
 		form.Del("resource")
 		b.expectTokens(form)
@@ -1008,7 +1098,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 	t.Run("concurrent refreshes with one token", func(t *testing.T) {
 		b := b.with(t)
 		name := agent()
-		tokens := b.login(clientID, redirect, name, false)
+		tokens := b.login(clientID, redirect, name)
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}.Encode()
 		type result struct {
 			status int
@@ -1062,7 +1152,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 	t.Run("reuse after the grace window revokes the grant", func(t *testing.T) {
 		b := b.with(t)
 		name := agent()
-		tokens := b.login(clientID, redirect, name, false)
+		tokens := b.login(clientID, redirect, name)
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}
 		next := b.expectTokens(form)
 		b.exec(`UPDATE oauth_tokens SET used_at = now() - interval '61 seconds' WHERE token_hash = $1`, hashKey(tokens.refresh))
@@ -1076,7 +1166,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 	t.Run("reuse by another client within the grace window revokes the grant", func(t *testing.T) {
 		b := b.with(t)
 		name := agent()
-		tokens := b.login(clientID, redirect, name, false)
+		tokens := b.login(clientID, redirect, name)
 		next := b.expectTokens(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}})
 		b.expectTokenError(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {otherClient}}, "invalid_grant")
 		b.expectMCP(next.access, http.StatusUnauthorized)
@@ -1088,7 +1178,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 	t.Run("reuse within the grace window does not hand out the successor", func(t *testing.T) {
 		b := b.with(t)
 		name := agent()
-		tokens := b.login(clientID, redirect, name, false)
+		tokens := b.login(clientID, redirect, name)
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.refresh}, "client_id": {clientID}}
 		next := b.expectTokens(form)
 		status, out := b.token(form)
@@ -1101,7 +1191,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 
 	t.Run("refresh failures look alike", func(t *testing.T) {
 		b := b.with(t)
-		tokens := b.login(clientID, redirect, agent(), false)
+		tokens := b.login(clientID, redirect, agent())
 		descriptions := map[string]bool{}
 		check := func(token, client string) {
 			t.Helper()
@@ -1126,7 +1216,7 @@ func TestOAuthTokenEndpoint(t *testing.T) {
 
 	t.Run("hashes only at rest", func(t *testing.T) {
 		b := b.with(t)
-		tokens := b.login(clientID, redirect, agent(), false)
+		tokens := b.login(clientID, redirect, agent())
 		var leaked bool
 		err := b.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM oauth_tokens WHERE token_hash IN ($1, $2))
 			OR EXISTS (SELECT 1 FROM oauth_requests WHERE code_hash LIKE 'mm%')`, tokens.access, tokens.refresh).Scan(&leaked)
@@ -1142,7 +1232,7 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	b := startOAuthLoginBus(t, ctx)
 	const redirect = "http://localhost:53682/callback"
 	clientID := b.register("Scope Client", redirect)
-	tokens := b.login(clientID, redirect, "scoped", false)
+	tokens := b.login(clientID, redirect, "scoped-a-")
 	b.expectMCP(tokens.access, http.StatusOK)
 
 	// REST and admin routes refuse it in every auth mode.
@@ -1197,16 +1287,22 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	b.expect(oauthCall{method: http.MethodGet, path: "/messages", key: tokens.access}, http.StatusUnauthorized)
 
 	// A revoked grant, and a deleted agent, end its tokens.
-	fresh := b.login(clientID, redirect, "scoped-2", false)
+	fresh := b.login(clientID, redirect, "scoped-b-")
 	b.expectMCP(fresh.access, http.StatusOK)
-	b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE agent = 'scoped-2'`)
+	b.exec(`UPDATE oauth_grants SET revoked_at = now() WHERE prefix = 'scoped-b-'`)
 	b.expectMCP(fresh.access, http.StatusUnauthorized)
-	gone := b.login(clientID, redirect, "scoped-3", false)
-	b.exec(`DELETE FROM agents WHERE name = 'scoped-3'`)
+	// So does revoking it through the admin route.
+	gone := b.login(clientID, redirect, "scoped-c-")
+	b.expectMCP(gone.access, http.StatusOK)
+	var goneID int64
+	if err := b.pool.QueryRow(ctx, `SELECT id FROM oauth_grants WHERE prefix = 'scoped-c-'`).Scan(&goneID); err != nil {
+		t.Fatal(err)
+	}
+	b.expect(oauthCall{method: http.MethodDelete, path: "/oauth/grants/" + strconv.FormatInt(goneID, 10), key: oauthLoginTestAdmin}, http.StatusNoContent)
 	b.expectMCP(gone.access, http.StatusUnauthorized)
 
 	// Any method on the exact /mcp path is authenticated.
-	if resp, _ := b.do(oauthCall{method: http.MethodHead, path: "/mcp", key: b.login(clientID, redirect, "scoped-head", false).access}); resp.StatusCode == http.StatusUnauthorized {
+	if resp, _ := b.do(oauthCall{method: http.MethodHead, path: "/mcp", key: b.login(clientID, redirect, "scoped-d-").access}); resp.StatusCode == http.StatusUnauthorized {
 		t.Fatal("HEAD /mcp with a valid access token returned 401")
 	}
 
@@ -1216,7 +1312,7 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
 		b.expect(oauthCall{method: http.MethodGet, path: path, key: stale}, http.StatusOK)
 	}
-	renewed := b.login(clientID, redirect, "scoped-4", false)
+	renewed := b.login(clientID, redirect, "scoped-e-")
 	resp, body := b.do(oauthCall{method: http.MethodPost, path: "/oauth/token", key: stale, contentType: "application/x-www-form-urlencoded",
 		body: url.Values{"grant_type": {"refresh_token"}, "refresh_token": {renewed.refresh}, "client_id": {clientID}}.Encode()})
 	if resp.StatusCode != http.StatusOK {
@@ -1228,7 +1324,7 @@ func TestOAuthAccessTokenScope(t *testing.T) {
 		body: "grant_type=password&client_id=" + clientID}, http.StatusBadRequest)
 
 	// keyRevoked ends an expired token, so a long-lived request stops then.
-	live := b.login(clientID, redirect, "scoped-5", false)
+	live := b.login(clientID, redirect, "scoped-f-")
 	p := principal{agent: "scoped-5", oauthTokenHash: hashKey(live.access)}
 	if revoked, err := keyRevoked(ctx, b.pool, p); err != nil || revoked {
 		t.Fatalf("live token keyRevoked = %v, %v", revoked, err)

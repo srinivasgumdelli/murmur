@@ -77,7 +77,9 @@ func startMessagingBus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sv
 	mux.Handle("/agents/", Agents(pool))
 	mux.Handle("/messages", Messages(pool))
 	mux.Handle("/messages/", Messages(pool))
+	mux.HandleFunc("/messages/poll", Poll(pool, NewNotifier()))
 	mux.Handle("/mcp", MCP(pool, svc, "required"))
+	installOAuthRevocationRoutes(mux, pool, "required", messagingTestAdmin, &claimLimiter{limit: 1000, window: time.Minute, now: time.Now})
 	server := httptest.NewServer(AuthMiddleware(pool, "required", messagingTestAdmin, mux))
 	t.Cleanup(server.Close)
 	return &messagingBus{t: t, ctx: ctx, pool: pool, server: server}

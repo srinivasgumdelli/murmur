@@ -96,6 +96,18 @@ func registerProfile(ctx context.Context, pool *pgxpool.Pool, actor principal, r
 		} else if revoked {
 			return errKeyRevoked
 		}
+		// An OAuth session's agent may have been deleted or taken over by
+		// another login since it registered. Never recreate it.
+		if actor.oauthGrant != 0 {
+			var owned bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents a JOIN oauth_grants g ON g.id = $2
+				WHERE a.name = $1 AND `+grantOwnsAgentSQL+`)`, req.Name, actor.oauthGrant).Scan(&owned); err != nil {
+				return err
+			}
+			if !owned {
+				return errSessionAgentNotOwned
+			}
+		}
 		if actor.admin {
 			if err := checkSelfEnrolledVariant(ctx, tx, req.Name); err != nil {
 				return err

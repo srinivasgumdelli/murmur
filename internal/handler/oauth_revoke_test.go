@@ -287,8 +287,9 @@ func TestOAuthRevocationAndReaping(t *testing.T) {
 		}
 		first := list[0]
 		if first["id"] != float64(id) || first["client_id"] != "mmcl_a" || first["client_name"] != "client mmcl_a" ||
-			first["agent"] != "admin-agent" || first["revoked_at"] != nil || first["last_used_at"] != nil || first["created_at"] == nil ||
-			len(first["redirect_uris"].([]any)) != 1 || len(first) != 8 {
+			first["agent"] != "admin-agent" || first["prefix"] != "admin-agent-" || len(first["agents"].([]any)) != 0 ||
+			first["revoked_at"] != nil || first["last_used_at"] != nil || first["created_at"] == nil ||
+			len(first["redirect_uris"].([]any)) != 1 || len(first) != 10 {
 			t.Errorf("list entry %v", first)
 		}
 

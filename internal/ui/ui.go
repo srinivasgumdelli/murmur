@@ -121,13 +121,12 @@ type OAuthRequest struct {
 	StartedAt   string
 	ExpiresAt   string
 	ExpiresIn   string
-	// AgentName is the name the login will act as: the suggestion, or the
-	// name the operator checked.
-	AgentName string
-	// NameStatus is "new", "existing" or "refused".
-	NameStatus string
-	// NameNotice explains a refused name.
-	NameNotice string
+	// Prefix is the name prefix the login's sessions will act under: the
+	// suggestion, or the prefix the operator checked.
+	Prefix string
+	// PrefixNotice explains why Prefix cannot be approved; it is empty for
+	// a valid prefix.
+	PrefixNotice string
 }
 
 // RenderConsent writes the OAuth consent page, with the same headers as the

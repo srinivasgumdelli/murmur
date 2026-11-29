@@ -162,7 +162,8 @@ CREATE TABLE IF NOT EXISTS watch_tokens (
 CREATE INDEX IF NOT EXISTS idx_watch_tokens_agent ON watch_tokens (agent);
 -- Native MCP OAuth: Murmur is the authorization server for /mcp. Clients
 -- register dynamically, an operator approves each login on the consent
--- page, and one grant binds a client to one agent. Codes and tokens are
+-- page, and a grant authorizes the client (one agent per grant at first,
+-- a name prefix since session identity, below). Codes and tokens are
 -- stored only as SHA-256 hashes.
 CREATE TABLE IF NOT EXISTS oauth_clients (
     client_id     TEXT PRIMARY KEY,
@@ -212,6 +213,16 @@ CREATE TABLE IF NOT EXISTS oauth_requests (
     code_used_at    TIMESTAMPTZ,
     grant_id        BIGINT REFERENCES oauth_grants(id) ON DELETE CASCADE
 );
+-- Session identity: a grant authorizes a name prefix, and each MCP session
+-- acts as its own agent under it. A grant made before prefixes keeps its
+-- agent, which stays reachable as the exact legacy name, and gets
+-- "<agent>-" as its prefix. New grants carry only a prefix.
+ALTER TABLE oauth_grants ADD COLUMN IF NOT EXISTS prefix TEXT;
+ALTER TABLE oauth_grants ALTER COLUMN agent DROP NOT NULL;
+UPDATE oauth_grants SET prefix = agent || '-' WHERE prefix IS NULL AND agent IS NOT NULL;
+-- Records which grant created an agent for one of its sessions.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS oauth_grant BIGINT REFERENCES oauth_grants(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_agents_oauth_grant ON agents (oauth_grant);
 `
 
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {
